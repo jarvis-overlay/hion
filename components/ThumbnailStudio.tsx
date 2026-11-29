@@ -4,7 +4,6 @@ import { useEffect, useRef, useState, useTransition } from 'react';
 import { shrinkImageForUpload } from '@/lib/clientImage';
 import {
   createProject,
-  updateProjectCategory,
   deleteProject,
   addThumbnailImage,
   generateThumbnailBatch,
@@ -34,6 +33,8 @@ import {
 
 // 썸네일은 상세페이지 섹션과 달리 그 자체가 결과물이라 "좀 크게 보여야
 // 한다"는 요청으로 큼직하게(288px) 보여준다.
+// 참고 이미지 최대 장수 (서버 lib/styledThumbnail.ts의 MAX_REFERENCE_IMAGES와 같은 값 - 그쪽은 서버 전용이라 여기서 따로 둔다)
+const MAX_REFERENCE_IMAGES = 5;
 const LARGE = 'w-72 h-72';
 const MEDIUM = 'w-56 h-56';
 
@@ -629,8 +630,6 @@ function ProjectEditor({
   const [styleMsg, setStyleMsg] = useState<string | null>(null);
   const [mainDraft, setMainDraft] = useState<ImageDraft>(newImageDraft());
   const [additionalDrafts, setAdditionalDrafts] = useState<ImageDraft[]>([newImageDraft()]);
-  const [editingCategory, setEditingCategory] = useState(false);
-  const [categoryInput, setCategoryInput] = useState(project.category || '');
 
   // URL/사진 하나만 넣으면 매번 "+ 행 추가"로 직접 여러 장을 만들지
   // 않아도, 메인 썸네일 1장 + 추가 이미지 3~7장을 자동으로 한 번에
@@ -662,6 +661,12 @@ function ProjectEditor({
   // ("추가 이미지에다가 프롬프트를 내가 입력할 수 있어야해"라는 요청으로 추가) -
   // 입력하면 모든 추가 이미지가 이 장면 하나로 만들어진다.
   const [customScenePrompt, setCustomScenePrompt] = useState('');
+  // 참고 이미지(최대 5장): 추가 이미지를 이런 분위기로 만들고 싶을 때 첨부한다. 위 분위기 문구와 같이 분석해서 스타일로 쓴다.
+  const [referenceFiles, setReferenceFiles] = useState<File[]>([]);
+  const [referencePreviews, setReferencePreviews] = useState<string[]>([]);
+  const referenceInputRef = useRef<HTMLInputElement>(null);
+  // 마지막 일괄 생성에서 참고 이미지로 만든 스타일 - "추가 이미지 더 만들기"가 같은 스타일을 다시 쓴다
+  const [referenceBrief, setReferenceBrief] = useState<any>(null);
   const [batchResult, setBatchResult] = useState<string | null>(null);
   // 적어둔 입력(URL·수량·패키지·메모)은 만들기를 돌린 뒤에도 남기고, 돌릴 때마다 기록해서 이전 입력으로 되돌릴 수 있게 한다
   const savedForm = useSavedForm(
@@ -837,6 +842,7 @@ function ProjectEditor({
     fd.set('mainPrompt', mainPrompt.trim());
     if (stagedMain) fd.set('mainStyle', 'staged');
     fd.set('customPrompt', customScenePrompt.trim());
+    referenceFiles.forEach((f) => fd.append('referenceImages', f));
     fd.set('packages', JSON.stringify(validPackages.map((p) => ({ items: p.items, additional: p.additional, template: p.template, flip: p.flip, badge: p.badge, badgeShape: p.badgeShape, badgeColor: p.badgeColor }))));
     if (usePackageOnly) fd.set('packageOnly', '1');
     fd.set('additionalCount', String(DEFAULT_ADDITIONAL));
@@ -852,12 +858,15 @@ function ProjectEditor({
         setError(res?.error ?? '요청이 실패했어요. 다시 시도해주세요.');
         return;
       }
+      setReferenceBrief(res.referenceBrief ?? null);
       setBatchResult(
         `메인 썸네일 ${res.mainOk}/${res.mainTotal}장` +
           (res.colorGroups > 1 ? ` (색상 ${res.colorGroups}개)` : '') +
           (res.packageTotal > 0 ? ` · 패키지 ${res.packageOk}/${res.packageTotal}개` : '') +
           ` · 추가 이미지 ${res.additionalOk}/${res.additionalTotal}장 생성 완료` +
-          (res.styleKind === 'learned'
+          (res.styleKind === 'reference'
+            ? ` (참고 이미지 ${res.styleSourceCount}장을 분석한 스타일 적용)`
+            : res.styleKind === 'learned'
             ? ` (쿠팡 인기상품 ${res.styleSourceCount}개 분석${
                 res.styleAnalysis ? ` · 갤러리 이미지 ${res.styleAnalysis.galleryImages}장` : ''
               } 스타일 적용)`
@@ -882,7 +891,14 @@ function ProjectEditor({
     setMoreResult((prev) => ({ ...prev, [colorKey]: '' }));
     setBusyId(busyKey);
     startTransition(async () => {
-      const res = await generateMoreAdditionalImages(project.id, colorKey, count, productNote, morePrompt);
+      const res = await generateMoreAdditionalImages(
+        project.id,
+        colorKey,
+        count,
+        productNote,
+        morePrompt,
+        referenceBrief ? JSON.stringify(referenceBrief) : ''
+      );
       setBusyId(null);
       if (!res || 'error' in res) {
         setError(res?.error ?? '요청이 실패했어요. 다시 시도해주세요.');
@@ -1000,6 +1016,15 @@ function ProjectEditor({
     });
   }
 
+  function handleReferenceRemove(index: number) {
+    setReferenceFiles((prev) => prev.filter((_, i) => i !== index));
+    setReferencePreviews((prev) => {
+      if (prev[index]) URL.revokeObjectURL(prev[index]);
+      return prev.filter((_, i) => i !== index);
+    });
+    setReferenceBrief(null);
+  }
+
   function handleBatchFileRemove(index: number) {
     setBatchFiles((prev) => prev.filter((_, i) => i !== index));
     setBatchPreviews((prev) => prev.filter((_, i) => i !== index));
@@ -1033,34 +1058,6 @@ function ProjectEditor({
         <button onClick={onClose} className="text-xs text-inkSoft hover:text-ink">
           목록으로
         </button>
-      </div>
-
-      <div className="text-xs text-inkSoft">
-        {editingCategory ? (
-          <div className="flex items-center gap-2">
-            <input
-              value={categoryInput}
-              onChange={(e) => setCategoryInput(e.target.value)}
-              placeholder="카테고리/검색어 (예: 휴대용 선풍기) - 쿠팡 인기상품을 참고해서 효과를 더 퀄리티 있게 만들어요"
-              className="border border-paperLine bg-white px-2 py-1 text-xs flex-1"
-            />
-            <button
-              onClick={() =>
-                startTransition(() => {
-                  updateProjectCategory(project.id, categoryInput);
-                  setEditingCategory(false);
-                })
-              }
-              className="text-accent font-semibold"
-            >
-              저장
-            </button>
-          </div>
-        ) : (
-          <button onClick={() => setEditingCategory(true)} className="hover:text-ink">
-            {project.category ? `카테고리: ${project.category}` : '+ 카테고리 설정 (쿠팡 인기상품 스타일로 추가 이미지 만들기)'}
-          </button>
-        )}
       </div>
 
       {project.category && (
@@ -1147,7 +1144,7 @@ function ProjectEditor({
           />
           {!batchCategory.trim() && (
             <p className="text-[11px] text-warn">
-              비워두면 쿠팡 인기상품을 참고하지 않고 범용 기본 구성으로 만들어요.
+              비워두면 쿠팡 인기상품을 참고하지 않고 범용 기본 구성으로 만들어요(참고 이미지를 첨부하면 그 이미지로 만들어요).
             </p>
           )}
         </div>
@@ -1339,16 +1336,82 @@ function ProjectEditor({
             </label>
           )}
           {(batchFiles.length > 0 || batchUrl.trim()) && (
-            <label className="grid gap-1 text-[11px] font-semibold text-inkSoft">
-              장면 프롬프트 직접 입력 (선택 - 입력하면 학습된 스타일 대신 이 장면으로 추가 이미지를 전부 만들어요)
-              <textarea
-                value={customScenePrompt}
-                onChange={(e) => setCustomScenePrompt(e.target.value)}
-                rows={2}
-                placeholder="예: 눈이 소복이 쌓인 겨울 현관 바닥에 놓인 모습, 따뜻한 느낌의 조명"
-                className="border border-paperLine bg-white px-2 py-1.5 text-xs font-normal text-ink"
+            <div className="grid gap-2 bg-paper rounded p-2.5">
+              <p className="text-[11px] font-semibold text-inkSoft">
+                참고 이미지 · 원하는 분위기 (선택 - 추가 이미지를 이런 느낌으로 만들고 싶을 때)
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                {referencePreviews.map((src, i) => (
+                  <div key={i} className="relative">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={src} alt={`참고 이미지 ${i + 1}`} className="w-16 h-16 object-cover rounded border border-paperLine" />
+                    <button
+                      type="button"
+                      onClick={() => handleReferenceRemove(i)}
+                      aria-label={`참고 이미지 ${i + 1} 삭제`}
+                      className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-ink text-white text-[11px] leading-none"
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
+                {referenceFiles.length < MAX_REFERENCE_IMAGES && (
+                  <button
+                    type="button"
+                    onClick={() => referenceInputRef.current?.click()}
+                    className="w-16 h-16 rounded border border-dashed border-paperLine bg-white text-[11px] text-inkSoft hover:bg-paperLine/40 px-1"
+                  >
+                    + 참고 이미지
+                  </button>
+                )}
+                <span className="text-[11px] text-inkSoft">{referenceFiles.length}/{MAX_REFERENCE_IMAGES}장</span>
+              </div>
+              <input
+                ref={referenceInputRef}
+                type="file"
+                accept="image/*"
+                multiple
+                className="hidden"
+                onChange={async (e) => {
+                  const raws = Array.from(e.target.files || []);
+                  e.target.value = '';
+                  if (raws.length === 0) return;
+                  const room = MAX_REFERENCE_IMAGES - referenceFiles.length;
+                  const picked = raws.slice(0, Math.max(0, room));
+                  if (raws.length > picked.length) setError(`참고 이미지는 최대 ${MAX_REFERENCE_IMAGES}장까지예요. 넘는 사진은 뺐어요.`);
+                  try {
+                    const shrunk = await Promise.all(picked.map((r) => shrinkImageForUpload(r)));
+                    setReferenceFiles((prev) => [...prev, ...shrunk].slice(0, MAX_REFERENCE_IMAGES));
+                    setReferencePreviews((prev) => [...prev, ...shrunk.map((f) => URL.createObjectURL(f))].slice(0, MAX_REFERENCE_IMAGES));
+                    setReferenceBrief(null);
+                  } catch {
+                    setError('참고 이미지를 읽지 못했어요. 다른 이미지로 다시 시도해주세요.');
+                  }
+                }}
               />
-            </label>
+              <label className="grid gap-1 text-[11px] font-semibold text-inkSoft">
+                원하는 분위기 / 장면 프롬프트
+                <textarea
+                  value={customScenePrompt}
+                  onChange={(e) => setCustomScenePrompt(e.target.value)}
+                  rows={2}
+                  placeholder="예: 따뜻한 우드톤 거실, 아침 햇살이 드는 포근한 느낌 / (참고 이미지 없이 쓰면 이 장면 하나로 추가 이미지를 전부 만들어요)"
+                  className="border border-paperLine bg-white px-2 py-1.5 text-xs font-normal text-ink"
+                />
+              </label>
+              <p className="text-[11px] text-inkSoft leading-relaxed">
+                {referenceFiles.length > 0
+                  ? '참고 이미지의 배경·소품·조명·컷 구성을 분석해서 그 분위기로 추가 이미지를 만들어요(문구를 적으면 같이 반영). 참고 이미지를 쓰면 위 카테고리 인기상품 학습은 건너뛰어요. 내 상품은 원본 사진 그대로 쓰고, 참고 이미지 속 상품·로고는 따라 하지 않아요. 메인 썸네일은 쿠팡 규정대로 흰 배경이라 영향이 없어요.'
+                  : '참고 이미지를 넣으면 그 분위기로, 안 넣고 문구만 적으면 그 장면 하나로 추가 이미지를 만들어요. 둘 다 비우면 카테고리 인기상품 스타일(또는 기본 구성)로 만들어요.'}
+              </p>
+              {referenceBrief && (
+                <p className="text-[11px] text-profit">
+                  참고 이미지 스타일 적용됨 · {referenceBrief.summary}
+                  <br />
+                  추가 이미지 &quot;더 만들기&quot;도 이 스타일로 만들어요.
+                </p>
+              )}
+            </div>
           )}
           {batchFiles.length > 0 && (
             <div className="grid gap-2 bg-paper rounded p-2.5">
@@ -1609,7 +1672,7 @@ function ProjectEditor({
                 메인은 그대로 두고 추가 이미지만 더 만들기 (사진을 다시 올릴 필요 없이 저장된 메인 사진을 재사용해요)
               </p>
               <label className="grid gap-1 text-[11px] font-semibold text-inkSoft">
-                장면 프롬프트 직접 입력 (선택 - 비우면 학습된 스타일에서 자동으로 골라요)
+                장면 프롬프트 직접 입력 (선택 - 비우면 {referenceBrief ? '첨부한 참고 이미지 스타일' : '학습된 스타일'}에서 자동으로 골라요)
                 <textarea
                   value={morePrompt}
                   onChange={(e) => setMorePrompt(e.target.value)}
@@ -1727,15 +1790,22 @@ function ProjectEditor({
               </div>
             </div>
           ) : (
-            <DraftForm
-              draft={mainDraft}
-              onChange={(patch) => setMainDraft((prev) => ({ ...prev, ...patch }))}
-              onGenerate={handleGenerateMain}
-              busy={isPending && busyId === 'main-draft'}
-              label="메인 썸네일 만들기"
-              library={library}
-              currentProjectId={project.id}
-            />
+            <details className="text-xs">
+              <summary className="cursor-pointer text-accent font-semibold">
+                한 장씩 직접 만들기 (고급) - 보통은 위 &quot;한 번에 만들기&quot;를 쓰면 돼요
+              </summary>
+              <div className="mt-2">
+                <DraftForm
+                  draft={mainDraft}
+                  onChange={(patch) => setMainDraft((prev) => ({ ...prev, ...patch }))}
+                  onGenerate={handleGenerateMain}
+                  busy={isPending && busyId === 'main-draft'}
+                  label="메인 썸네일 만들기"
+                  library={library}
+                  currentProjectId={project.id}
+                />
+              </div>
+            </details>
           )
         ) : (
           <div className="grid gap-3">
@@ -1853,7 +1923,11 @@ function ProjectEditor({
               );
             })}
 
-        <div className="grid gap-2">
+        <details className="text-xs">
+          <summary className="cursor-pointer text-accent font-semibold">
+            한 장씩 직접 추가하기 (고급) - 보통은 위 &quot;한 번에 만들기&quot;를 쓰면 돼요
+          </summary>
+          <div className="grid gap-2 mt-2">
           {additionalDrafts.map((d) => (
             <DraftForm
               key={d.id}
@@ -1874,7 +1948,8 @@ function ProjectEditor({
           >
             + 행 추가
           </button>
-        </div>
+          </div>
+        </details>
       </section>
 
       {deleteMsg && <p className="text-xs text-profit bg-profitBg rounded-md px-3 py-2">{deleteMsg}</p>}

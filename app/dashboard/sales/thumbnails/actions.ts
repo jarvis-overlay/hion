@@ -27,6 +27,9 @@ import { parseBadgeEdit, parsePackageLabel, readBadgeSpec, type BadgeSpec } from
 import { generateThumbnailCopies, sanitizeThumbnailCopy } from '@/lib/ai';
 import {
   learnStyleBrief,
+  learnStyleBriefFromReferences,
+  normalizeStyleBrief,
+  MAX_REFERENCE_IMAGES,
   generateStyledAdditionalImage,
   STYLE_BRIEF_TTL_MS,
   DEFAULT_STYLE_BRIEF,
@@ -647,8 +650,10 @@ export async function generateThumbnailBatch(
       additionalOk: number;
       additionalTotal: number;
       colorGroups: number;
-      // 'learned' = 쿠팡 인기상품 분석 스타일, 'default' = 범용 기본 구성(쿠팡 참고 없음)
-      styleKind: 'learned' | 'default';
+      // 'reference' = 사용자가 첨부한 참고 이미지 스타일, 'learned' = 쿠팡 인기상품 분석 스타일, 'default' = 범용 기본 구성(쿠팡 참고 없음)
+      styleKind: 'reference' | 'learned' | 'default';
+      // 참고 이미지로 만든 스타일(추가 이미지 "더 만들기"에서 같은 스타일을 다시 쓰도록 화면이 들고 있는다)
+      referenceBrief: StyleBrief | null;
       styleSourceCount: number;
       styleAnalysis: StyleAnalysisInfo | null;
       packageOk: number;
@@ -735,8 +740,14 @@ export async function generateThumbnailBatch(
   }
   const productName = (projectRow?.title || '').trim() || category;
   const productNote = String(formData.get('productNote') || '').trim().slice(0, 400);
-  // 장면을 직접 입력하면 학습된/기본 컷 대신 이 장면으로만 추가 이미지를 만든다
+  // 원하는 분위기/장면 문구. 참고 이미지가 있으면 그 이미지를 분석할 때 같이 반영하고,
+  // 참고 이미지가 없으면 학습된/기본 컷 대신 이 장면으로만 추가 이미지를 만든다.
   const customPrompt = String(formData.get('customPrompt') || '').trim().slice(0, 400);
+  // 참고 이미지(최대 5장): 분위기·구성을 분석해서 추가 이미지 스타일로 쓴다 (메인 썸네일은 쿠팡 규정대로 흰 배경이라 영향 없음)
+  const referenceFiles = formData
+    .getAll('referenceImages')
+    .filter((f): f is File => f instanceof File && f.size > 0)
+    .slice(0, MAX_REFERENCE_IMAGES);
   // 메인 썸네일에 적용할 요청(예: 그림자를 연하게). 비우면 지금처럼 규정대로 흰 배경 메인만 만든다
   const mainPrompt = String(formData.get('mainPrompt') || '').trim().slice(0, 400);
   // 패션의류·잡화는 쿠팡이 연출컷(원본 배경 유지)을 허용한다 - 켜면 메인을 흰 배경 누끼 대신 원본 사진을 상품 중심으로 잘라 만든다
@@ -747,10 +758,30 @@ export async function generateThumbnailBatch(
   const packageOnly = formData.get('packageOnly') === '1' && packages.length > 0;
   notes.push(...parsedPackages.warnings);
   let brief: StyleBrief = DEFAULT_STYLE_BRIEF;
-  let styleKind: 'learned' | 'default' = 'default';
+  let styleKind: 'reference' | 'learned' | 'default' = 'default';
   let styleSourceCount = 0;
   let styleAnalysis: StyleAnalysisInfo | null = null;
-  if (category) {
+  let referenceBrief: StyleBrief | null = null;
+  if (referenceFiles.length > 0) {
+    try {
+      const images = await Promise.all(
+        referenceFiles.map(async (f) => ({ buffer: Buffer.from(await f.arrayBuffer()), mimeType: f.type || 'image/jpeg' }))
+      );
+      referenceBrief = await learnStyleBriefFromReferences({ images, mood: customPrompt, productName });
+    } catch (e: any) {
+      notes.push(
+        `⚠ 참고 이미지를 분석하지 못해서 ${category ? '쿠팡 인기상품 스타일(또는 기본 구성)' : '기본 구성'}으로 만들었어요: ${e?.message || String(e)}`
+      );
+    }
+  }
+  // 참고 이미지 스타일이 만들어졌으면 분위기 문구는 이미 반영된 것이라 장면 직접 입력으로 또 쓰지 않는다
+  const sceneOverride = referenceBrief ? '' : customPrompt;
+  if (referenceBrief) {
+    brief = referenceBrief;
+    styleKind = 'reference';
+    styleSourceCount = referenceFiles.length;
+    styleAnalysis = referenceBrief.analysis ?? null;
+  } else if (category) {
     try {
       const learned = await getOrLearnBrief(supabase, category);
       brief = learned.brief;
@@ -876,7 +907,7 @@ export async function generateThumbnailBatch(
         label,
         startIndex: startIndexes[i],
         note: productNote,
-        customPrompt,
+        customPrompt: sceneOverride,
       })
     )
   );
@@ -898,7 +929,7 @@ export async function generateThumbnailBatch(
         startIndex: packageStarts[i],
         note: productNote,
         fromPackage: true,
-        customPrompt,
+        customPrompt: sceneOverride,
       })
     )
   );
@@ -943,6 +974,7 @@ export async function generateThumbnailBatch(
     styleKind,
     styleSourceCount,
     styleAnalysis,
+    referenceBrief,
     packageOk: packagesOk.length,
     packageTotal: packages.length,
     notes: Array.from(new Set(notes)),
@@ -957,7 +989,9 @@ export async function generateMoreAdditionalImages(
   colorLabel: string,
   count: number,
   note: string,
-  customPrompt: string = ''
+  customPrompt: string = '',
+  // 이번 화면에서 참고 이미지로 만든 스타일(JSON). 있으면 인기상품 학습 대신 이 스타일을 쓴다.
+  referenceBriefJson: string = ''
 ): Promise<{ error: string } | { success: true; ok: number; total: number }> {
   const supabase = createClient();
   const label = colorLabel.trim() || null;
@@ -991,7 +1025,18 @@ export async function generateMoreAdditionalImages(
   const category = (projectRow.category || '').trim();
   const productName = (projectRow.title || '').trim() || category;
   let brief: StyleBrief = DEFAULT_STYLE_BRIEF;
-  if (category) {
+  let sceneOverride = customPrompt.trim().slice(0, 400);
+  let usedReference = false;
+  if (referenceBriefJson) {
+    try {
+      // 화면에서 되돌려 받은 값이라 그대로 믿지 않고 형식을 다시 검증한다
+      brief = normalizeStyleBrief(JSON.parse(referenceBriefJson));
+      usedReference = true; // 장면 프롬프트를 직접 입력했으면 그게 우선이다(컷 구성만 바뀌고 나머지는 같음)
+    } catch {
+      // 해석 못 하면 아래 기존 방식으로 계속
+    }
+  }
+  if (!usedReference && category) {
     try {
       brief = (await getOrLearnBrief(supabase, category)).brief;
     } catch {
@@ -1015,7 +1060,7 @@ export async function generateMoreAdditionalImages(
     label,
     startIndex,
     note: note.trim().slice(0, 400),
-    customPrompt: customPrompt.trim().slice(0, 400),
+    customPrompt: sceneOverride,
   });
 
   const results = await mapLimit(jobs, 3, (job) =>

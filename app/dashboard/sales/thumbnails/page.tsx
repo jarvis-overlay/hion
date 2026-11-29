@@ -33,8 +33,8 @@ export default async function ThumbnailsPage() {
       <h1 className="font-display text-2xl font-bold mb-1">썸네일 제작</h1>
       <p className="text-sm text-inkSoft mb-6">
         상품 사진을 올리면 1000x1000 썸네일을 만들어줘요. 검색결과에 노출되는 대표 이미지인 "메인 썸네일"은
-        흰 배경 상품 사진으로, 상세 갤러리에 들어가는 "추가 이미지"는 카테고리를 설정하면 쿠팡 인기상품을
-        분석한 스타일로 만들어요.
+        흰 배경 상품 사진으로, 상세 갤러리에 들어가는 "추가 이미지"는 참고 이미지(최대 5장)와 원하는 분위기를
+        적으면 그 느낌으로, 카테고리를 설정하면 쿠팡 인기상품을 분석한 스타일로 만들어요.
       </p>
       <ThumbnailStudio projects={projects || []} styleBriefs={styleBriefs} />
     </div>

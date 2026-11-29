@@ -45,6 +45,7 @@ export interface StyleAnalysisInfo {
   mainImages: number; // 분석한 검색결과 대표 이미지 수
   galleryImages: number; // 분석한 상품 페이지 갤러리 이미지 수
   galleryProducts: number; // 갤러리를 읽는 데 성공한 상품 수
+  referenceImages?: number; // 사용자가 직접 첨부한 참고 이미지 수 (참고 이미지로 만든 스타일일 때만)
 }
 
 export interface StyleBrief {
@@ -159,7 +160,7 @@ export function normalizeStyleBrief(raw: any): StyleBrief {
     .filter((s: StyleShot) => s.scene)
     .slice(0, 8);
   if (shots.length < 3) {
-    throw new Error('인기상품 스타일 분석 결과를 해석하지 못했어요. 잠시 후 다시 시도해주세요.');
+    throw new Error('스타일 분석 결과를 해석하지 못했어요. 잠시 후 다시 시도해주세요.');
   }
   return {
     summary: str(raw?.summary, 400),
@@ -189,6 +190,79 @@ async function collectWithin<T>(tasks: Promise<T>[], ms: number): Promise<T[]> {
   const wrapped = tasks.map((t) => t.then((v) => void done.push(v)).catch(() => undefined));
   await Promise.race([Promise.all(wrapped), new Promise<void>((r) => setTimeout(r, ms))]);
   return done.slice();
+}
+
+// 사용자가 직접 첨부한 참고 이미지(최대 5장)와 원하는 분위기 문구로 스타일(StyleBrief)을 만든다.
+// 인기상품 학습(learnStyleBrief)과 같은 형태의 결과를 돌려주므로 이후 생성 과정은 그대로 쓴다.
+// 참고 이미지는 AI에 직접 넘기지 않고 글로 된 규칙(배경·소품·조명·컷 구성)으로만 옮긴다 -
+// 남의 상품·로고·구도가 결과물에 섞이지 않게 하고, 내 상품은 원본 사진 그대로 쓰기 위해서다.
+export const MAX_REFERENCE_IMAGES = 5;
+
+export async function learnStyleBriefFromReferences(args: {
+  images: { buffer: Buffer; mimeType: string }[];
+  mood?: string;
+  productName?: string;
+}): Promise<StyleBrief> {
+  const mood = (args.mood || '').trim().slice(0, 400);
+  const productName = (args.productName || '').trim();
+  // 분석에는 큰 원본이 필요 없어서 줄여 보낸다 (속도·비용) - 줄이지 못하면 원본 그대로
+  const prepared: { buffer: Buffer; mimeType: string }[] = [];
+  for (const img of args.images.slice(0, MAX_REFERENCE_IMAGES)) {
+    try {
+      const buf = await sharp(img.buffer).rotate().resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 85 }).toBuffer();
+      prepared.push({ buffer: buf, mimeType: 'image/jpeg' });
+    } catch {
+      prepared.push(img);
+    }
+  }
+  if (prepared.length === 0) throw new Error('참고 이미지를 읽지 못했어요. 다른 이미지로 다시 첨부해주세요.');
+
+  const prompt = `당신은 쿠팡 상품 이미지 기획자입니다. 판매자가 "이런 느낌으로 만들고 싶다"며 고른 참고 이미지 ${prepared.length}장이 첨부돼 있습니다. 이 이미지들의 분위기·구성을 분석해서, ${productName ? `"${productName}" ` : '내 상품'}의 추가 이미지(상세 갤러리)를 만들 때 따를 "구성 규칙"을 뽑아주세요.
+${mood ? `
+판매자가 직접 적은 원하는 분위기/요청: "${mood}"
+이 요청을 최우선으로 반영하세요. 참고 이미지와 충돌하면 판매자 요청을 따르세요.
+` : ''}
+분석 규칙:
+- 참고 이미지의 특정 브랜드·로고·문구·상품 디자인을 그대로 베끼지 마세요. 배경, 소품, 조명·색감, 컷 종류, 구도, 문구 배치 방식 같은 "분위기와 구성"만 정리하세요.
+- 참고 이미지 속 상품은 내 상품이 아닙니다. 내 상품의 모양·색을 바꾸는 내용은 넣지 마세요(배경·소품·구도·확대 정도만).
+- 서로 다른 컷 6~8개를 제안하세요. 참고 이미지에서 실제로 보이는 컷 유형(연출 장면, 확대 디테일, 소재 설명, 구성 안내 등)을 우선하고, 한 가지 구도만 반복하지 마세요.
+- 컷의 scene은 이미지 생성 AI에게 줄 장면 묘사(한국어)입니다. 글자·숫자·로고가 들어가는 장면은 금지입니다.
+- 사람/모델이 등장하는 장면은 만들지 마세요. 상품만, 또는 소품과 함께 있는 장면으로만 구성하세요.
+- textPosition은 문구를 얹을 위치("top" 또는 "bottom")이고, 상품은 그 반대쪽에 배치됩니다. 컷마다 적절히 섞어주세요.
+- layout은 "caption"(한 줄 헤드라인+보조문구), "bullets"(제목 + 장점 3개 목록), "badge"(모서리 강조 배지 + 헤드라인) 중 컷에 맞게 고르세요.
+
+반드시 아래 JSON 객체로만 응답하세요:
+{
+  "summary": "참고 이미지의 공통된 분위기와 구성 2~3문장",
+  "background": "공통 배경/분위기",
+  "props": "자주 쓰는 소품/연출 요소",
+  "lighting": "조명·색감 톤",
+  "sellingPoints": ["참고 이미지에서 강조되는 장점 키워드(한국어 단어) 최대 6개, 없으면 빈 배열"],
+  "shots": [{"title": "짧은 컷 이름", "scene": "장면 묘사", "textPosition": "top 또는 bottom", "layout": "caption 또는 bullets 또는 badge"}]
+}`;
+
+  const parts: Record<string, unknown>[] = [{ text: prompt }];
+  for (const img of prepared) {
+    parts.push({ inlineData: { mimeType: img.mimeType, data: img.buffer.toString('base64') } });
+  }
+  const apiKey = requireEnv('GEMINI_API_KEY');
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${VISION_MODEL}:generateContent?key=${apiKey}`,
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ contents: [{ parts }] }) }
+  );
+  const json = await res.json();
+  if (!res.ok) throw new Error(json?.error?.message || `Gemini API 오류 (HTTP ${res.status})`);
+  const text: string = (json.candidates?.[0]?.content?.parts || []).map((p: any) => p.text || '').join('');
+  let raw: any;
+  try {
+    raw = parseJsonObject(text);
+  } catch {
+    console.error('[styledThumbnail] 참고 이미지 분석 응답 파싱 실패:', text.slice(0, 500));
+    throw new Error('참고 이미지 분석 결과를 해석하지 못했어요. 잠시 후 다시 시도해주세요.');
+  }
+  const brief = normalizeStyleBrief(raw);
+  brief.analysis = { mainImages: 0, galleryImages: 0, galleryProducts: 0, referenceImages: prepared.length };
+  return brief;
 }
 
 export async function learnStyleBrief(
