@@ -269,6 +269,60 @@ async function removeWhiteBackground(imageBuffer: Buffer): Promise<Buffer> {
   return sharp(data, { raw: { width, height, channels } }).png().toBuffer();
 }
 
+// 배경과 이어진 흰색만 지우는 누끼. removeWhiteBackground는 상품 안쪽의 흰색까지 전부 투명하게 만들어서
+// 하얀 상품이 색 있는 배경 위에서 반투명하게 비쳐 보인다. 이 함수는 사진 가장자리에서 시작해 이어진 흰 영역만
+// 배경으로 보고, 상품 안쪽의 흰색(하얀 플라스틱·흰 천 등)은 그대로 불투명하게 둔다.
+async function removeWhiteBackgroundEdge(imageBuffer: Buffer): Promise<Buffer> {
+  const { data, info } = await sharp(imageBuffer).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  const { width: W, height: H, channels } = info;
+  const N = W * H;
+  const WHITE_LOW = 18;
+  const WHITE_HIGH = 60;
+  const dist = (p: number) => 255 - Math.min(data[p * channels], data[p * channels + 1], data[p * channels + 2]);
+  const isBg = (p: number) => data[p * channels + 3] < 24 || dist(p) <= WHITE_LOW;
+  const reached = new Uint8Array(N);
+  const stack = new Int32Array(N);
+  let top = 0;
+  const push = (p: number) => {
+    if (reached[p] || !isBg(p)) return;
+    reached[p] = 1;
+    stack[top++] = p;
+  };
+  for (let x = 0; x < W; x++) {
+    push(x);
+    push((H - 1) * W + x);
+  }
+  for (let y = 0; y < H; y++) {
+    push(y * W);
+    push(y * W + W - 1);
+  }
+  while (top > 0) {
+    const p = stack[--top];
+    const x = p % W;
+    if (x > 0) push(p - 1);
+    if (x < W - 1) push(p + 1);
+    if (p >= W) push(p - W);
+    if (p < N - W) push(p + W);
+  }
+  for (let p = 0; p < N; p++) {
+    const a = p * channels + 3;
+    if (reached[p]) {
+      data[a] = 0;
+      continue;
+    }
+    // 배경과 맞닿은 테두리만 부드럽게(안티에일리어싱), 안쪽은 그대로 불투명
+    const x = p % W;
+    const nearBg =
+      (x > 0 && reached[p - 1]) || (x < W - 1 && reached[p + 1]) || (p >= W && reached[p - W]) || (p < N - W && reached[p + W]);
+    if (nearBg) {
+      const d = dist(p);
+      const alpha = d >= WHITE_HIGH ? 255 : Math.round(((d - WHITE_LOW) / (WHITE_HIGH - WHITE_LOW)) * 255);
+      data[a] = Math.min(data[a], Math.max(0, alpha));
+    }
+  }
+  return sharp(data, { raw: { width: W, height: H, channels } }).png().toBuffer();
+}
+
 // 누끼에서 "가장 큰 덩어리"와 비슷한 크기의 덩어리만 남기고 작은 조각(옆 상품이 크롭에 걸쳐 남은 부분, 얼룩)은 지운다.
 // 사진 한 장에 같은 상품의 여러 색상이 나란히 있을 때, 고른 1개만 남기려고 쓴다.
 export async function keepMainComponents(cutoutPng: Buffer, minRatio = 0.2): Promise<Buffer> {
@@ -1478,8 +1532,9 @@ export async function cutoutProductPhoto(
   productImage: { buffer: Buffer; mimeType: string },
   opts: { ready?: boolean } = {}
 ): Promise<Buffer> {
-  if (opts.ready) return sharp(await removeWhiteBackground(productImage.buffer)).trim().toBuffer();
+  // 실사 합성(추가 이미지)용이라 상품 안쪽의 흰색은 지우지 않는다(하얀 상품이 반투명해지는 문제)
+  if (opts.ready) return sharp(await removeWhiteBackgroundEdge(productImage.buffer)).trim().toBuffer();
   const cropped = await cropToProduct(productImage.buffer, productImage.mimeType);
   const cleaned = await cleanProductPhotoForCutout(cropped, productImage.mimeType);
-  return sharp(await removeWhiteBackground(cleaned.buffer)).trim().toBuffer();
+  return sharp(await removeWhiteBackgroundEdge(cleaned.buffer)).trim().toBuffer();
 }

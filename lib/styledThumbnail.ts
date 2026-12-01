@@ -452,17 +452,19 @@ export async function overlayThumbnailCopy(
   const effective: ShotLayout =
     layout === 'bullets' && points.length > 0 ? 'bullets' : layout === 'badge' && copy.badge ? 'badge' : 'caption';
 
-  const scrimH = effective === 'bullets' ? 520 : 380;
+  const scrimH = effective === 'bullets' ? 480 : 320;
   const grad =
     position === 'top' ? ctx.createLinearGradient(0, 0, 0, scrimH) : ctx.createLinearGradient(0, S, 0, S - scrimH);
-  grad.addColorStop(0, 'rgba(0,0,0,0.66)');
+  // 밝은 배경이 탁해 보이지 않게 옅게 깔고, 글자 가독성은 글자 그림자로 보강한다
+  grad.addColorStop(0, 'rgba(0,0,0,0.46)');
+  grad.addColorStop(0.55, 'rgba(0,0,0,0.2)');
   grad.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.fillStyle = grad;
   ctx.fillRect(0, position === 'top' ? 0 : S - scrimH, S, scrimH);
 
   ctx.textBaseline = 'top';
-  ctx.shadowColor = 'rgba(0,0,0,0.35)';
-  ctx.shadowBlur = 10;
+  ctx.shadowColor = 'rgba(0,0,0,0.55)';
+  ctx.shadowBlur = 12;
 
   if (effective === 'bullets') {
     const head = fitHeadline(ctx, copy.headline, maxWidth, 68);
