@@ -28,6 +28,14 @@ export function pickMainRowsToReplace<T extends { id: string; style_spec?: unkno
   return rows.filter((r) => (isSceneMainSpec(r.style_spec) ? wantsSceneMain(mode) : wantsCutoutMain(mode)));
 }
 
+// 패키지 라벨(lib/thumbnailPackage.ts packageLabel)은 배지가 켜져 있으면 맨 끝에 ' 배지'가 붙는다.
+// 같은 패키지 구성의 연출샷이 배지 유무(both+배지 / scene 단독)에 따라 두 라벨 중 하나로 저장될 수 있어서,
+// 연출샷을 교체할 때는 두 변형을 모두 찾는다.
+export function packageLabelBadgeVariants(label: string): string[] {
+  const base = label.replace(/\s배지$/, '');
+  return [base, `${base} 배지`];
+}
+
 // 같은 색상에 메인이 둘(누끼·연출샷)일 수 있을 때 누끼 행이 먼저 오도록 정렬 (화면 표시·"기준 행" 선택용)
 export function sortMainRowsCutoutFirst<T extends { style_spec?: unknown }>(rows: T[]): T[] {
   return [...rows].sort((a, b) => Number(isSceneMainSpec(a.style_spec)) - Number(isSceneMainSpec(b.style_spec)));
@@ -39,6 +47,10 @@ export interface SceneMainSpec {
   scene: { background: string; props: string; lighting: string; hint?: string };
   productName?: string;
   note?: string;
+  // 입력 사진이 이미 흰 배경에 상품만 있는 합성본(패키지 합성)이면 true - 누끼를 다시 따지 않고 그대로 쓴다
+  readyCutout?: boolean;
+  // 패키지만 만들 때 올린 원본 사진 목록 ("이전에 올린 사진" 목록에서 다시 쓰기 위해)
+  sources?: { color: string; url: string }[];
 }
 
 export function readSceneMainSpec(styleSpec: unknown): SceneMainSpec | null {
@@ -49,10 +61,19 @@ export function readSceneMainSpec(styleSpec: unknown): SceneMainSpec | null {
   const hint = str(sc.hint, 400);
   const productName = str(s.productName, 120);
   const note = str(s.note, 800);
+  // 새 필드는 화이트리스트에서 버려지지 않게 보존한다 (readyCutout이 사라지면 합성본이 AI 크롭 파이프라인을 타 상품이 망가진다)
+  const readyCutout = s.readyCutout === true;
+  const sources = Array.isArray(s.sources)
+    ? (s.sources as unknown[])
+        .filter((x): x is { color: string; url: string } => !!x && typeof (x as any).color === 'string' && typeof (x as any).url === 'string' && !!(x as any).url)
+        .map((x) => ({ color: x.color, url: x.url }))
+    : [];
   return {
     mainScene: true,
     scene: { background: str(sc.background, 400), props: str(sc.props, 400), lighting: str(sc.lighting, 400), ...(hint ? { hint } : {}) },
     ...(productName ? { productName } : {}),
     ...(note ? { note } : {}),
+    ...(readyCutout ? { readyCutout: true } : {}),
+    ...(sources.length > 0 ? { sources } : {}),
   };
 }

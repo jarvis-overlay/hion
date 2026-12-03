@@ -334,10 +334,15 @@ function ImageCard({
   const [editError, setEditError] = useState<string | null>(null);
   const [editMsg, setEditMsg] = useState<string | null>(null);
   const [isEditPending, startEditTransition] = useTransition();
-  // 대표 이미지 종류: 연출샷(일반 판매용) / 누끼(흰 배경, 광고용). 패키지 메인·연출컷 유지(staged)는 태그를 붙이지 않는다.
+  // 대표 이미지 종류: 연출샷(일반 판매용) / 누끼(흰 배경, 광고용). 연출컷 유지(staged)는 태그를 붙이지 않는다. 패키지 메인도 같은 태그를 쓴다.
   const isSceneMain = img.kind === 'main' && img.style_spec?.mainScene === true;
   const isCutoutMain =
-    img.kind === 'main' && !isSceneMain && img.style_spec?.staged !== true && !String(img.color_label || '').startsWith('패키지 ');
+    img.kind === 'main' &&
+    !isSceneMain &&
+    img.style_spec?.staged !== true &&
+    // 수량 배지가 붙은 패키지 메인은 광고 규정에 맞지 않으므로 '광고용' 태그를 붙이지 않는다
+    !(String(img.color_label || '').startsWith('패키지 ') && / 배지$/.test(String(img.color_label)));
+  const isPackageMain = img.kind === 'main' && String(img.color_label || '').startsWith('패키지 ');
   // 실패한 카드를 "다시 생성"할 때 덧붙일 요청(선택)
   const [retryPrompt, setRetryPrompt] = useState('');
 
@@ -561,7 +566,7 @@ function ImageCard({
             onChange={(e) => setEditPrompt(e.target.value)}
             rows={2}
             placeholder={
-              String(img.color_label || '').startsWith('패키지 ') && / 배지$/.test(String(img.color_label))
+              !isSceneMain && String(img.color_label || '').startsWith('패키지 ') && / 배지$/.test(String(img.color_label))
                 ? '수정할 내용을 입력하세요 (예: 수량 숫자 크게 / 배지를 왼쪽 위로 / x5로 표기 / 배지 없애줘)'
                 : '수정할 내용을 입력하세요 (예: 그림자를 더 연하게 해줘, 제품을 살짝 왼쪽으로 옮겨줘)'
             }
@@ -574,6 +579,11 @@ function ImageCard({
           >
             {isEditPending ? '수정 중...' : '수정 적용'}
           </button>
+          {isSceneMain && isPackageMain && (
+            <p className="text-[10px] text-red-600 font-semibold">
+              ⚠ 패키지 연출샷은 AI가 이미지를 다시 그려 상품 개수·색·배치가 바뀔 수 있어요. 수량이 틀리면 판매 문제가 되니 수정 후 패키지 구성과 꼭 비교해 확인하세요. 배지 수정은 연출샷에서 쓸 수 없어요.
+            </p>
+          )}
           {isSceneMain && (
             <p className="text-[10px] text-warn">
               AI가 이미지를 다시 그려 상품이 달라질 수 있어요. 수정한 뒤 원본 사진과 꼭 비교해 확인해주세요. 상품 그대로 배경만 새로 만들려면 위 &quot;한 번에 만들기&quot;에서 연출샷을 다시 만드세요.
@@ -1319,7 +1329,7 @@ function ProjectEditor({
                   <span className="text-inkSoft">장</span>
                 </div>
               ))}
-              {batchAdditionalTotal + batchColorKeys.length + (mainMode === 'both' ? batchColorKeys.length : 0) > 12 && (
+              {batchAdditionalTotal + batchColorKeys.length + (mainMode === 'both' ? batchColorKeys.length + validPackages.length : 0) > 12 && (
                 <p className="text-[11px] text-warn">
                   한 번에 12장을 넘으면 시간이 오래 걸려 일부가 만들어지지 않을 수 있어요. 색상을 나눠서 생성하는 걸
                   권장해요.
@@ -1334,7 +1344,7 @@ function ProjectEditor({
                 [
                   { value: 'cutout', label: '누끼 (흰 배경, 광고용 · 기본)', desc: '상품만 오려 순백 배경에 올려요. 쿠팡 광고 대표 이미지 규정에 맞아요.' },
                   { value: 'scene', label: '연출샷 (일반 판매용)', desc: '상품은 원본 사진 그대로 두고, AI가 배경 장면만 새로 만들어요. 글자·배지는 넣지 않아요.' },
-                  { value: 'both', label: '둘 다', desc: '색상마다 누끼 1장 + 연출샷 1장을 같이 만들어요.' },
+                  { value: 'both', label: '둘 다', desc: `${usePackageOnly ? '패키지' : '색상'}마다 누끼 1장 + 연출샷 1장을 같이 만들어요.` },
                 ] as const
               ).map((o) => (
                 <label key={o.value} className="flex items-start gap-2">
@@ -1353,7 +1363,7 @@ function ProjectEditor({
                 </label>
               ))}
               {mainMode !== 'cutout' && (
-                <span className="block">연출샷은 색상당 AI 이미지 1장이 더 들어요.</span>
+                <span className="block">연출샷은 {usePackageOnly ? '패키지' : '색상'}당 AI 이미지 1장이 더 들어요.</span>
               )}
               {mainMode !== 'cutout' && (
                 <span className="block text-[11px] text-red-600 font-semibold">
@@ -1363,7 +1373,12 @@ function ProjectEditor({
               {mainMode !== 'cutout' && batchColorKeys.length >= 3 && (
                 <span className="block">연출샷은 시간이 오래 걸려요. 색상이 3개 이상이면 나눠서 만드는 걸 권장해요.</span>
               )}
-              <span className="block">패키지(세트) 메인에는 적용되지 않아요.</span>
+              {mainMode !== 'cutout' && validPackages.length >= 3 && (
+                <span className="block">패키지 연출샷은 시간이 오래 걸려요. 패키지가 3개 이상이면 나눠서 만드는 걸 권장해요.</span>
+              )}
+              {mainMode !== 'cutout' && (
+                <span className="block">패키지(세트) 메인에도 적용돼요. 패키지 합성 이미지를 배경 장면 위에 올려요(수량 배지는 연출샷에 붙지 않아요).</span>
+              )}
               {mainMode === 'scene' && stagedMain && (
                 <span className="block text-warn">연출샷만 만들면 아래 &quot;연출컷 유지&quot;는 적용되지 않아요 (누끼 메인에만 적용돼요).</span>
               )}
@@ -1725,8 +1740,8 @@ function ProjectEditor({
             {isPending && busyId === 'batch'
               ? '생성 중... (시간이 좀 걸려요)'
               : usePackageOnly
-                ? `패키지 ${validPackages.length}개 (메인 ${validPackages.length}장 + 추가 ${validPackages.reduce((s, p) => s + p.additional, 0)}장) 한 번에 생성`
-                : `메인 ${batchColorKeys.length * (mainMode === 'both' ? 2 : 1)}장 + 추가 ${batchAdditionalTotal}장${validPackages.length > 0 ? ` + 패키지 ${validPackages.length}개 (메인 ${validPackages.length}장 + 추가 ${validPackages.reduce((s, p) => s + p.additional, 0)}장)` : ''} 한 번에 생성`}
+                ? `패키지 ${validPackages.length}개 (메인 ${validPackages.length * (mainMode === 'both' ? 2 : 1)}장 + 추가 ${validPackages.reduce((s, p) => s + p.additional, 0)}장) 한 번에 생성`
+                : `메인 ${batchColorKeys.length * (mainMode === 'both' ? 2 : 1)}장 + 추가 ${batchAdditionalTotal}장${validPackages.length > 0 ? ` + 패키지 ${validPackages.length}개 (메인 ${validPackages.length * (mainMode === 'both' ? 2 : 1)}장 + 추가 ${validPackages.reduce((s, p) => s + p.additional, 0)}장)` : ''} 한 번에 생성`}
           </button>
           {batchResult && <p className="text-[11px] text-accent">{batchResult}</p>}
           {batchNotes.map((n, i) => (

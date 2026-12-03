@@ -26,6 +26,7 @@ import {
   wantsCutoutMain,
   wantsSceneMain,
   pickMainRowsToReplace,
+  packageLabelBadgeVariants,
   readSceneMainSpec,
   isSceneMainSpec,
   type SceneMainSpec,
@@ -442,6 +443,7 @@ async function runSceneMainGeneration(
         brief: spec.scene,
         productName: spec.productName,
         hint: [spec.scene.hint, spec.note].filter(Boolean).join('\n') || null,
+        readyCutout: spec.readyCutout === true,
       });
     } catch (e: any) {
       const m = String(e?.message || e);
@@ -1013,16 +1015,15 @@ export async function generateThumbnailBatch(
   if (makeSceneMain && !makeCutoutMain && stagedRequested) {
     notes.push('연출샷만 만들어서 "패션 연출컷 유지" 설정은 적용하지 않았어요 (누끼 메인에만 적용돼요).');
   }
-  if (makeSceneMain && packages.length > 0) {
-    notes.push('패키지(세트) 메인에는 연출샷이 적용되지 않아요 (기존 방식으로 만들었어요).');
-  }
 
   // 4-2) 패키지 메인: 색상별 사진을 누끼로 따서 정확한 수량만큼 한 장에 배치 (패키지 2개씩 동시에)
+  let packageSceneSkipped = 0;
   const packageResults = await mapLimit(packages, 2, async (p) => {
     // 색상 이름은 올린 사진의 라벨 표기로 통일한다 (공백/대소문자만 다른 입력도 같은 색으로 봄)
     const resolved = p.items.map((it) => ({ color: allGroups.find(([l]) => l && sameColor(l, it.color))?.[0] ?? it.color, qty: it.qty }));
     // 수량 배지는 사용자가 직접 켠 경우에만 (쿠팡 광고 이미지 가이드: 배지는 냉동식품만 허용, 그 외는 위반)
-    const badgeOn = !!p.badge;
+    // 연출샷에는 배지를 붙이지 않는다. 연출샷만 만들 때는 배지 없는 행이 '배지' 라벨을 달지 않게 라벨 계산에서도 badge=false.
+    const badgeOn = !!p.badge && makeCutoutMain;
     const label = packageLabel({ items: resolved, additional: p.additional, template: p.template, flip: p.flip, badge: badgeOn });
     const items: { productImage: BatchSource; quantity: number; colorHint?: string }[] = [];
     for (const it of p.items) {
@@ -1065,8 +1066,41 @@ export async function generateThumbnailBatch(
           if (url) sources.push({ color: resolved[i].color, url });
         }
       }
-      const saved = await savePackageMain(supabase, projectId, label, composite, shown, badgeSpec, sources);
-      if ('error' in saved) return { label, p, error: saved.error };
+      if (makeCutoutMain) {
+        const saved = await savePackageMain(supabase, projectId, label, composite, shown, badgeSpec, sources);
+        if ('error' in saved) return { label, p, error: saved.error };
+      }
+      // 패키지 연출샷: 코드가 만든 패키지 합성본(배지 없는 composite)을 그대로 상품으로 쓰고 AI는 배경만 만든다 (합성 -> 장면 직렬).
+      // 연출샷이 실패하거나 건너뛰어도 합성본은 그대로 돌려줘서 패키지 추가 이미지는 계속 만들어진다.
+      if (makeSceneMain) {
+        if (p.badge) {
+          notes.push(`"${label}" 연출샷에는 배지를 붙이지 않았어요${makeCutoutMain ? ' (누끼 메인에만 붙어요)' : ''}.`);
+        }
+        if (Date.now() - startedAt > BATCH_DEADLINE_MS) {
+          packageSceneSkipped++;
+        } else {
+          // 연출샷은 배지 유무(both+배지 / scene 단독)에 따라 라벨이 달라질 수 있어서 ' 배지' 유무 두 라벨 모두에서 기존 연출샷을 교체한다
+          const sceneDelErr = await deleteMainRowsByLabel(supabase, projectId, packageLabelBadgeVariants(label), true);
+          if (sceneDelErr) {
+            notes.push(`⚠ 패키지 연출샷 실패 ("${label}"): 기존 연출샷을 정리하지 못했어요 (${sceneDelErr}). 같은 구성이 두 장 생기지 않도록 새로 만들지 않았어요.`);
+          } else {
+            const packageSceneSpec: SceneMainSpec = {
+              ...sceneSpecForBatch,
+              readyCutout: true,
+              ...(packageOnly && sources.length > 0 ? { sources } : {}),
+            };
+            const sr = await insertAndGenerateSceneMain(
+              supabase,
+              projectId,
+              { buffer: composite, mimeType: 'image/jpeg' },
+              packageSceneSpec,
+              label,
+              null
+            );
+            if ('error' in sr) notes.push(`⚠ 패키지 연출샷 실패 ("${label}", 누끼로 대신 만들지 않았어요): ${sr.error}`);
+          }
+        }
+      }
       return { label, p, composite };
     } catch (e: any) {
       return { label, p, error: e?.message || String(e) };
@@ -1074,6 +1108,9 @@ export async function generateThumbnailBatch(
   });
   const packagesOk = packageResults.filter((r): r is typeof r & { composite: Buffer } => 'composite' in r);
   for (const r of packageResults) if ('error' in r) notes.push(`"${r.label}" 생성 실패: ${r.error}`);
+  if (packageSceneSkipped > 0) {
+    notes.push(`시간 제한으로 패키지 연출샷을 건너뛰었어요 (${packageSceneSkipped}개 패키지, 패키지가 많으면 나눠서 만들어 주세요)`);
+  }
   if (packages.length > 0 && allGroups.every(([l]) => !l)) {
     notes.push('⚠ 패키지는 사진마다 색상 라벨이 있어야 만들 수 있어요.');
   }
@@ -1268,6 +1305,26 @@ export async function generateMoreAdditionalImages(
   return { success: true, ok, total: jobs.length };
 }
 
+// 같은 라벨(패키지 구성)의 메인 행 중 연출샷(scene=true) 또는 누끼류(scene=false)만 지운다. 실패하면 오류 문구를 돌려준다.
+async function deleteMainRowsByLabel(
+  supabase: ReturnType<typeof createClient>,
+  projectId: string,
+  label: string | string[], // 여러 라벨이면 그중 하나라도 일치하는 행 (연출샷의 ' 배지' 유무 변형)
+  scene: boolean
+): Promise<string | null> {
+  const { data, error } = await supabase
+    .from('thumbnail_images')
+    .select('id, style_spec')
+    .eq('project_id', projectId)
+    .eq('kind', 'main')
+    .in('color_label', Array.isArray(label) ? label : [label]);
+  if (error) return error.message;
+  const ids = (data || []).filter((r: any) => isSceneMainSpec(r.style_spec) === scene).map((r: any) => r.id as string);
+  if (ids.length === 0) return null;
+  const { error: delErr } = await supabase.from('thumbnail_images').delete().in('id', ids);
+  return delErr ? delErr.message : null;
+}
+
 // 패키지 메인: 이미 완성된 합성 이미지를 그대로 저장한다 (누끼 파이프라인을 다시 타지 않음).
 // 같은 패키지 구성의 기존 메인은 교체한다.
 async function savePackageMain(
@@ -1279,7 +1336,11 @@ async function savePackageMain(
   badgeSpec?: BadgeSpec,
   sources: { color: string; url: string }[] = [] // 만들 때 쓴 원본 사진 (이전에 올린 사진 목록에서 다시 쓰기 위해)
 ): Promise<{ error: string } | { success: true; url: string }> {
-  await supabase.from('thumbnail_images').delete().eq('project_id', projectId).eq('kind', 'main').eq('color_label', label);
+  // 같은 라벨의 기존 "누끼류" 메인만 교체한다 (같은 라벨의 연출샷 행은 유지). 못 지우면 이중 행이 생기지 않도록 새로 만들지 않는다.
+  const cleanErr = await deleteMainRowsByLabel(supabase, projectId, label, false);
+  if (cleanErr) {
+    return { error: `기존 패키지 메인을 정리하지 못했어요 (${cleanErr}). 같은 구성이 두 장 생기지 않도록 새로 만들지 않았어요. 다시 시도해주세요.` };
+  }
   const imageId = randomUUID();
   const body = await enforceThumbnailSize(shown);
   const outPath = `thumbnails/${projectId}/${imageId}-output.jpg`;
@@ -1389,7 +1450,7 @@ export async function retryThumbnailImage(
 
   // 배지 있는 패키지 메인: 다시 만들기도 같은 합성본에 배지를 다시 붙인다 (일반 누끼 방식으로 돌리면 배지가 사라진다)
   const pkRetry = parsePackageLabel(img.color_label);
-  if (img.kind === 'main' && pkRetry.isPackage && pkRetry.badge && img.input_image_url) {
+  if (img.kind === 'main' && pkRetry.isPackage && pkRetry.badge && img.input_image_url && !isSceneMainSpec(img.style_spec)) {
     let spec = readBadgeSpec(img.style_spec);
     let summary: string[] = [];
     let handled = !extra;
@@ -1549,7 +1610,7 @@ export async function editThumbnailImage(
 
   // 패키지 메인의 수량 배지 수정(크기·위치·색·모양·표기·빼기)은 AI가 아니라 코드로 다시 합성한다
   const pk = parsePackageLabel(img.color_label);
-  if (img.kind === 'main' && pk.isPackage && pk.badge && img.input_image_url) {
+  if (img.kind === 'main' && pk.isPackage && pk.badge && img.input_image_url && !isSceneMainSpec(img.style_spec)) {
     const cur = readBadgeSpec(img.style_spec);
     const parsed = parseBadgeEdit(prompt, cur);
     if (parsed.relevant) {
@@ -1668,7 +1729,9 @@ export async function editThumbnailImage(
       ? {
           success: true,
           url: outputUrl,
-          message: '연출샷은 AI가 이미지를 다시 그려서 상품 모양·색이 달라질 수 있어요. 원본 사진과 꼭 비교해 확인해주세요.',
+          message: parsePackageLabel(img.color_label).isPackage
+            ? '⚠ 패키지 연출샷은 AI가 이미지를 다시 그려서 상품 개수·색·배치가 달라질 수 있어요. 수량이 틀리면 판매 문제가 되니 원본 패키지 구성과 꼭 비교해 확인해주세요.'
+            : '연출샷은 AI가 이미지를 다시 그려서 상품 모양·색이 달라질 수 있어요. 원본 사진과 꼭 비교해 확인해주세요.',
         }
       : { success: true, url: outputUrl };
   } catch (e: any) {
