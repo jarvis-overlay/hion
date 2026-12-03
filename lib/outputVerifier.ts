@@ -16,7 +16,7 @@ export interface MatchVerdict {
 }
 
 // 비전 모델의 판정 JSON을 해석한다 (순수 함수 - 단위 테스트용)
-export function judgeMatch(r: any, opts: { allowColorChange?: boolean } = {}): MatchVerdict {
+export function judgeMatch(r: any, opts: { allowColorChange?: boolean; sceneUse?: boolean } = {}): MatchVerdict {
   if (!r || typeof r !== 'object' || Array.isArray(r)) return { ok: true, issues: [], skipped: true };
   const issues: string[] = [];
   const o = typeof r.originalType === 'string' ? r.originalType.trim() : '';
@@ -28,6 +28,8 @@ export function judgeMatch(r: any, opts: { allowColorChange?: boolean } = {}): M
   if (r.looksNatural === false) {
     issues.push('결과 그림에 어색하게 뭉개지거나 의미 없는 물체·도형이 있어요 (특히 위쪽·가장자리)');
   }
+  // 사용 장면(소품·배경까지 AI가 그린 그림)에서만: 소품·배경에 읽을 수 있는 글자·로고가 있으면 불합격
+  if (opts.sceneUse && r.hasText === true) issues.push('결과 그림에 글자·로고가 보여요 (소품 용기에도 글자·로고 없이)');
   if (issues.length > 0 && typeof r.note === 'string' && r.note.trim()) issues.push(r.note.trim().slice(0, 120));
   return { ok: issues.length === 0, issues, skipped: false, originalType: o || undefined, resultType: t || undefined };
 }
@@ -43,7 +45,7 @@ function parseJsonObject(text: string): any {
 export async function verifyProductMatch(
   original: { buffer: Buffer; mimeType: string },
   generated: Buffer,
-  ctx: { productHint?: string | null; allowColorChange?: boolean } = {}
+  ctx: { productHint?: string | null; allowColorChange?: boolean; sceneUse?: boolean } = {}
 ): Promise<MatchVerdict> {
   try {
     const apiKey = process.env.GEMINI_API_KEY;
@@ -57,10 +59,14 @@ export async function verifyProductMatch(
 - 부품·디테일: 밴드, 솔기, 주머니, 지퍼, 로고 자리, 개수가 같은가. 특히 원본에 없는 봉제선·솔기·앞 트임(플라이)·가운데 세로선·곡선 박음질이 결과에 새로 생겼거나, 원본에 있는 것이 사라졌으면 sameParts=false (AI가 속옷·의류 앞면에 없는 봉제선을 그려 넣는 일이 잦으니 원단 면을 꼼꼼히 비교)
 - 자연스러움(looksNatural): 두 번째 사진이 그대로 상세페이지에 써도 될 만큼 자연스러운가. 위·아래·가장자리에 정체불명의 상자·도형·떠 있는 물체, 뭉개지거나 녹은 부분, 어색하게 잘리거나 겹친 부분, 흐림 덩어리, 의미 없는 줄·선만 있는 장면이면 false
 문제 삼지 않을 것: 촬영 각도, 배경, 조명, 손·모델·연기·반짝임 같은 연출, 사진 속 글자, 크기.
-애매하면 true로 판단하되, 종류나 실루엣이 다르거나 부자연스러우면 반드시 false입니다.
+애매하면 true로 판단하되, 종류나 실루엣이 다르거나 부자연스러우면 반드시 false입니다.${
+      ctx.sceneUse
+        ? `\n\n[사용 장면 검사] 두 번째 사진은 같은 상품이 여러 개 놓이거나 수납함·선반·일반 용기 같은 소품과 함께 있는 '사용 장면'입니다. 상품 개수·배치·소품·배경·크기·촬영 각도 차이는 문제 삼지 말고, 사진에서 판매 상품으로 보이는 것이 첫 번째 사진의 상품과 같은 종류·모양·색·부품인지만 보세요. 소품이 상품과 비슷해 보여도 소품은 무시하세요.\nhasText: 두 번째 사진의 소품 또는 배경에 읽을 수 있는 글자·로고·워터마크가 있으면 true (상품 자체에 원래 인쇄된 글자는 제외).`
+        : ''
+    }
 
 JSON 객체로만 답하세요:
-{"originalType":"원본 상품 종류를 한국어로 짧게","resultType":"결과 속 상품 종류","sameType":true,"sameSilhouette":true,"sameColor":true,"sameParts":true,"looksNatural":true,"note":"다르면 무엇이 어떻게 다른지 한 줄"}`;
+{"originalType":"원본 상품 종류를 한국어로 짧게","resultType":"결과 속 상품 종류","sameType":true,"sameSilhouette":true,"sameColor":true,"sameParts":true,"looksNatural":true,${ctx.sceneUse ? '"hasText":false,' : ''}"note":"다르면 무엇이 어떻게 다른지 한 줄"}`;
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${VISION_MODEL}:generateContent?key=${apiKey}`,
       {
@@ -82,7 +88,7 @@ JSON 객체로만 답하세요:
     const json = await res.json();
     if (!res.ok) throw new Error(json?.error?.message || `HTTP ${res.status}`);
     const text: string = (json.candidates?.[0]?.content?.parts || []).map((p: any) => p.text || '').join('');
-    return judgeMatch(parseJsonObject(text), { allowColorChange: ctx.allowColorChange });
+    return judgeMatch(parseJsonObject(text), { allowColorChange: ctx.allowColorChange, sceneUse: ctx.sceneUse });
   } catch (e: any) {
     console.error('[outputVerifier] 상품 일치 검사 실패 - 통과 처리:', e?.message || e);
     return { ok: true, issues: [], skipped: true };

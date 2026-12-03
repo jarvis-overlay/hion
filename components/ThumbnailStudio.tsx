@@ -336,9 +336,12 @@ function ImageCard({
   const [isEditPending, startEditTransition] = useTransition();
   // 대표 이미지 종류: 연출샷(일반 판매용) / 누끼(흰 배경, 광고용). 연출컷 유지(staged)는 태그를 붙이지 않는다. 패키지 메인도 같은 태그를 쓴다.
   const isSceneMain = img.kind === 'main' && img.style_spec?.mainScene === true;
+  // 사용 장면(일반 판매용): AI가 장면 전체를 그림 (mainUse). 연출샷과 달리 상품도 AI가 다시 그린다.
+  const isUseMain = img.kind === 'main' && img.style_spec?.mainUse === true;
   const isCutoutMain =
     img.kind === 'main' &&
     !isSceneMain &&
+    !isUseMain &&
     img.style_spec?.staged !== true &&
     // 수량 배지가 붙은 패키지 메인은 광고 규정에 맞지 않으므로 '광고용' 태그를 붙이지 않는다
     !(String(img.color_label || '').startsWith('패키지 ') && / 배지$/.test(String(img.color_label)));
@@ -480,6 +483,11 @@ function ImageCard({
           <p className="text-[11px] font-semibold text-inkSoft">연출샷 · 일반 판매용</p>
           <p className="text-[10px] text-red-600 text-center px-1 max-w-[16rem]">광고 대표 이미지로 쓰면 반려 위험</p>
         </>
+      ) : isUseMain ? (
+        <>
+          <p className="text-[11px] font-semibold text-inkSoft">사용 장면 · 일반 판매용</p>
+          <p className="text-[10px] text-red-600 text-center px-1 max-w-[16rem]">광고 대표 이미지로 쓰면 반려 위험 · 상품이 원본과 다를 수 있어요</p>
+        </>
       ) : img.style_spec?.shot ? (
         <p className="text-[11px] text-inkSoft text-center px-1 max-w-[16rem]">
           컷: {img.style_spec.shot.title}
@@ -523,7 +531,7 @@ function ImageCard({
             >
               {editing ? '취소' : '수정'}
             </button>
-            {!img.style_spec?.shot && !isSceneMain && img.input_image_url && (
+            {!img.style_spec?.shot && !isSceneMain && !isUseMain && img.input_image_url && (
               <button
                 onClick={handleMainOnly}
                 disabled={isMainOnlyPending}
@@ -566,7 +574,7 @@ function ImageCard({
             onChange={(e) => setEditPrompt(e.target.value)}
             rows={2}
             placeholder={
-              !isSceneMain && String(img.color_label || '').startsWith('패키지 ') && / 배지$/.test(String(img.color_label))
+              !isSceneMain && !isUseMain && String(img.color_label || '').startsWith('패키지 ') && / 배지$/.test(String(img.color_label))
                 ? '수정할 내용을 입력하세요 (예: 수량 숫자 크게 / 배지를 왼쪽 위로 / x5로 표기 / 배지 없애줘)'
                 : '수정할 내용을 입력하세요 (예: 그림자를 더 연하게 해줘, 제품을 살짝 왼쪽으로 옮겨줘)'
             }
@@ -587,6 +595,11 @@ function ImageCard({
           {isSceneMain && (
             <p className="text-[10px] text-warn">
               AI가 이미지를 다시 그려 상품이 달라질 수 있어요. 수정한 뒤 원본 사진과 꼭 비교해 확인해주세요. 상품 그대로 배경만 새로 만들려면 위 &quot;한 번에 만들기&quot;에서 연출샷을 다시 만드세요.
+            </p>
+          )}
+          {isUseMain && (
+            <p className="text-[10px] text-warn">
+              요청을 반영해 원본 사진으로 장면을 다시 만들어요(AI가 상품을 다시 그리므로 원본과 비교 확인).
             </p>
           )}
           {editError && <p className="text-[10px] text-warn">{editError}</p>}
@@ -686,7 +699,8 @@ function ProjectEditor({
   // 패션의류·잡화: 쿠팡이 연출컷(원본 배경)을 허용하는 카테고리라 메인을 흰 배경으로 바꾸지 않고 원본 사진을 상품 중심으로 잘라 만든다
   const [stagedMain, setStagedMain] = useState(false);
   // 대표 이미지 종류: 누끼(흰 배경, 광고용, 기본) / 연출샷(일반 판매용, AI가 배경만 만들고 상품은 원본 그대로) / 둘 다
-  const [mainMode, setMainMode] = useState<'cutout' | 'scene' | 'both'>('cutout');
+  // 사용 장면(use): AI가 사진을 참고해 상품 여러 개 + 소품까지 장면 전체를 그림 (단독 선택, 패키지에는 쓸 수 없음)
+  const [mainMode, setMainMode] = useState<'cutout' | 'scene' | 'both' | 'use'>('cutout');
   // 장면을 AI가 학습한 스타일/기본 구성에 맡기지 않고 직접 입력하고 싶을 때
   // ("추가 이미지에다가 프롬프트를 내가 입력할 수 있어야해"라는 요청으로 추가) -
   // 입력하면 모든 추가 이미지가 이 장면 하나로 만들어진다.
@@ -775,6 +789,8 @@ function ProjectEditor({
     .filter((p) => p.items.length > 0);
   const packageUnitCount = (p: { items: { qty: number }[] }) => p.items.reduce((s, i) => s + i.qty, 0);
   const usePackageOnly = packageOnly && validPackages.length > 0;
+  // 패키지 1개당 만들어지는 메인 장수 (사용 장면은 패키지 메인을 만들지 않는다)
+  const pkgMainPer = mainMode === 'both' ? 2 : mainMode === 'use' ? 0 : 1;
   const setBatchCountFor = (key: string, value: number) =>
     setBatchCounts((prev) => ({
       ...prev,
@@ -975,13 +991,17 @@ function ProjectEditor({
       const isMain = i.kind === 'main';
       const color = i.color_label ? `_${i.color_label}` : '';
       const isScene = isMain && i.style_spec?.mainScene === true;
-      // 같은 색상에 누끼·연출샷이 둘 다 있을 때 파일명으로 구분한다 (연출샷은 항상 접미사)
+      const isUse = isMain && i.style_spec?.mainUse === true;
+      // 같은 색상에 누끼·연출샷·사용 장면이 함께 있을 때 파일명으로 구분한다 (연출샷·사용 장면은 항상 접미사)
       const hasScenePeer =
-        isMain && !isScene && mainImages.some((m) => m.style_spec?.mainScene === true && (m.color_label || '') === (i.color_label || ''));
-      const modeSuffix = isScene ? '_연출샷' : hasScenePeer ? '_누끼' : '';
+        isMain &&
+        !isScene &&
+        !isUse &&
+        mainImages.some((m) => (m.style_spec?.mainScene === true || m.style_spec?.mainUse === true) && (m.color_label || '') === (i.color_label || ''));
+      const modeSuffix = isScene ? '_연출샷' : isUse ? '_사용장면' : hasScenePeer ? '_누끼' : '';
       const base = isMain ? `메인${color}${modeSuffix}` : `추가${String(i.position + 1).padStart(2, '0')}${color}`;
       const title = isMain
-        ? `${isScene ? '메인 연출샷' : '메인 썸네일'}${i.color_label ? ` · ${i.color_label}` : ''}`
+        ? `${isScene ? '메인 연출샷' : isUse ? '메인 사용 장면' : '메인 썸네일'}${i.color_label ? ` · ${i.color_label}` : ''}`
         : i.style_spec?.shot?.title
           ? `컷: ${i.style_spec.shot.title}`
           : `추가 이미지 ${i.position + 1}`;
@@ -1345,6 +1365,11 @@ function ProjectEditor({
                   { value: 'cutout', label: '누끼 (흰 배경, 광고용 · 기본)', desc: '상품만 오려 순백 배경에 올려요. 쿠팡 광고 대표 이미지 규정에 맞아요.' },
                   { value: 'scene', label: '연출샷 (일반 판매용)', desc: '상품은 원본 사진 그대로 두고, AI가 배경 장면만 새로 만들어요. 글자·배지는 넣지 않아요.' },
                   { value: 'both', label: '둘 다', desc: `${usePackageOnly ? '패키지' : '색상'}마다 누끼 1장 + 연출샷 1장을 같이 만들어요.` },
+                  {
+                    value: 'use',
+                    label: '사용 장면 (일반 판매용)',
+                    desc: 'AI가 상품 사진을 참고해 사용 장면 전체(예: 욕실 선반 위 수납함 여러 개에 소품을 담아둔 모습)를 그려요. 상품이 원본과 달라질 수 있어 자동 검사하고, 다르면 원본 사진으로 대체해요. 패키지(세트)에는 쓸 수 없어요.',
+                  },
                 ] as const
               ).map((o) => (
                 <label key={o.value} className="flex items-start gap-2">
@@ -1362,22 +1387,41 @@ function ProjectEditor({
                   </span>
                 </label>
               ))}
-              {mainMode !== 'cutout' && (
+              {(mainMode === 'scene' || mainMode === 'both') && (
                 <span className="block">연출샷은 {usePackageOnly ? '패키지' : '색상'}당 AI 이미지 1장이 더 들어요.</span>
               )}
-              {mainMode !== 'cutout' && (
+              {(mainMode === 'scene' || mainMode === 'both') && (
                 <span className="block text-[11px] text-red-600 font-semibold">
                   ⚠ 연출샷은 쿠팡 광고 대표 이미지로 쓰면 반려될 위험이 커요 (광고 이미지 가이드: 흰 배경, 글자·그래픽 오버레이 금지). 광고에는 &quot;누끼(흰 배경)&quot;를, 연출샷은 일반 판매 페이지용으로만 쓰세요.
                 </span>
               )}
-              {mainMode !== 'cutout' && batchColorKeys.length >= 3 && (
+              {(mainMode === 'scene' || mainMode === 'both') && batchColorKeys.length >= 3 && (
                 <span className="block">연출샷은 시간이 오래 걸려요. 색상이 3개 이상이면 나눠서 만드는 걸 권장해요.</span>
               )}
-              {mainMode !== 'cutout' && validPackages.length >= 3 && (
+              {(mainMode === 'scene' || mainMode === 'both') && validPackages.length >= 3 && (
                 <span className="block">패키지 연출샷은 시간이 오래 걸려요. 패키지가 3개 이상이면 나눠서 만드는 걸 권장해요.</span>
               )}
-              {mainMode !== 'cutout' && (
+              {(mainMode === 'scene' || mainMode === 'both') && (
                 <span className="block">패키지(세트) 메인에도 적용돼요. 패키지 합성 이미지를 배경 장면 위에 올려요(수량 배지는 연출샷에 붙지 않아요).</span>
+              )}
+              {mainMode === 'use' && (
+                <span className="block text-[11px] text-red-600 font-semibold">
+                  ⚠ 사용 장면은 쿠팡 광고 대표 이미지로 쓰면 반려될 위험이 커요(흰 배경 규정). 또 AI가 상품을 다시 그려서 색·모양·부품이 원본과 달라질 수 있어요. 자동 검사로 걸러도 완벽하지 않으니 원본과 꼭 비교하세요.
+                </span>
+              )}
+              {mainMode === 'use' && (
+                <span className="block">색상당 AI 이미지 1~2장(재생성 포함)과 검사가 더 들어요. 색상 2개까지 권장해요.</span>
+              )}
+              {mainMode === 'use' && validPackages.length > 0 && !usePackageOnly && (
+                <span className="block">패키지 메인은 만들지 않아요 (사용 장면은 패키지(세트)에 쓸 수 없어요).</span>
+              )}
+              {mainMode === 'use' && usePackageOnly && (
+                <span className="block text-[11px] text-red-600 font-semibold">
+                  ⚠ 패키지만 만들기에서는 사용 장면을 쓸 수 없어요. 메인 종류를 누끼 또는 연출샷으로 바꿔주세요.
+                </span>
+              )}
+              {mainMode === 'use' && stagedMain && (
+                <span className="block text-warn">사용 장면만 만들면 아래 &quot;연출컷 유지&quot;는 적용되지 않아요 (누끼 메인에만 적용돼요).</span>
               )}
               {mainMode === 'scene' && stagedMain && (
                 <span className="block text-warn">연출샷만 만들면 아래 &quot;연출컷 유지&quot;는 적용되지 않아요 (누끼 메인에만 적용돼요).</span>
@@ -1402,12 +1446,18 @@ function ProjectEditor({
                 ? '메인 썸네일 프롬프트 (선택 - 메인 썸네일 전체에 적용. 메인은 쿠팡 규정상 흰 배경이라 배경을 바꾸는 요청은 피하세요)'
                 : mainMode === 'scene'
                   ? '메인 연출샷 프롬프트 (선택 - 연출샷의 배경 요청으로 쓰여요. 상품은 원본 그대로예요)'
-                  : '메인 프롬프트 (선택 - 누끼에는 효과 요청으로, 연출샷에는 배경 요청으로 쓰여요. 누끼에서는 배경을 바꾸는 요청은 피하세요)'}
+                  : mainMode === 'use'
+                    ? '장면 설명 (선택 - 예: 욕실 수납장 선반 위에 수납함 여러 개를 놓고 화장품 병·튜브를 담아둔 사진). 비우면 AI가 상품에 맞는 사용 장면을 정해요'
+                    : '메인 프롬프트 (선택 - 누끼에는 효과 요청으로, 연출샷에는 배경 요청으로 쓰여요. 누끼에서는 배경을 바꾸는 요청은 피하세요)'}
               <textarea
                 value={mainPrompt}
                 onChange={(e) => setMainPrompt(e.target.value)}
                 rows={2}
-                placeholder="예: 그림자를 연하게, 상품을 조금 더 크게 (비우면 규정대로 흰 배경 메인만 만들어요)"
+                placeholder={
+                  mainMode === 'use'
+                    ? '예: 욕실 수납장 선반 위에 수납함 여러 개를 놓고 화장품 병·튜브를 담아둔 사진'
+                    : '예: 그림자를 연하게, 상품을 조금 더 크게 (비우면 규정대로 흰 배경 메인만 만들어요)'
+                }
                 className="border border-paperLine bg-white px-2 py-1.5 text-xs font-normal text-ink"
               />
             </label>
@@ -1734,14 +1784,15 @@ function ProjectEditor({
           )}
           <button
             onClick={handleBatchGenerate}
-            disabled={(isPending && busyId === 'batch') || (batchFiles.length === 0 && !batchUrl.trim())}
+            disabled={(isPending && busyId === 'batch') || (batchFiles.length === 0 && !batchUrl.trim()) || (mainMode === 'use' && usePackageOnly)}
+            title={mainMode === 'use' && usePackageOnly ? '사용 장면은 패키지만 만들기에서 쓸 수 없어요. 메인 종류를 바꿔주세요.' : undefined}
             className="btn-primary px-4 py-1.5 text-xs font-semibold disabled:opacity-50 justify-self-start"
           >
             {isPending && busyId === 'batch'
               ? '생성 중... (시간이 좀 걸려요)'
               : usePackageOnly
-                ? `패키지 ${validPackages.length}개 (메인 ${validPackages.length * (mainMode === 'both' ? 2 : 1)}장 + 추가 ${validPackages.reduce((s, p) => s + p.additional, 0)}장) 한 번에 생성`
-                : `메인 ${batchColorKeys.length * (mainMode === 'both' ? 2 : 1)}장 + 추가 ${batchAdditionalTotal}장${validPackages.length > 0 ? ` + 패키지 ${validPackages.length}개 (메인 ${validPackages.length * (mainMode === 'both' ? 2 : 1)}장 + 추가 ${validPackages.reduce((s, p) => s + p.additional, 0)}장)` : ''} 한 번에 생성`}
+                ? `패키지 ${validPackages.length}개 (메인 ${validPackages.length * pkgMainPer}장 + 추가 ${validPackages.reduce((s, p) => s + p.additional, 0)}장) 한 번에 생성`
+                : `메인 ${batchColorKeys.length * (mainMode === 'both' ? 2 : 1)}장 + 추가 ${batchAdditionalTotal}장${validPackages.length > 0 ? ` + 패키지 ${validPackages.length}개 (메인 ${validPackages.length * pkgMainPer}장 + 추가 ${validPackages.reduce((s, p) => s + p.additional, 0)}장)` : ''} 한 번에 생성`}
           </button>
           {batchResult && <p className="text-[11px] text-accent">{batchResult}</p>}
           {batchNotes.map((n, i) => (
@@ -1868,7 +1919,7 @@ function ProjectEditor({
                 />
               ))}
               <div className="text-xs text-inkSoft self-center">
-                새 사진을 올리면 지금 메인 썸네일을 교체해요 (연출샷이 있어도 함께 지워지고 누끼로 새로 만들어져요).
+                새 사진을 올리면 지금 메인 썸네일을 교체해요 (연출샷·사용 장면이 있어도 함께 지워지고 누끼로 새로 만들어져요).
                 <div className="mt-2">
                   <DraftForm
                     draft={mainDraft}

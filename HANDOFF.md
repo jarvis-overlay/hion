@@ -6,7 +6,18 @@
 
 이 PC = Windows `KW`(Tailscale 100.85.93.4, 사용자 계정 `user`, 프로젝트 `C:\Users\user\Desktop\py\hion`). 아래 "원격 접속" 절들에 나오는 `DESKTOP-2NH6PEF`(100.103.130.85, jarvis)는 **다른 윈도우 PC**다. 운영 서버는 **맥북**(`gim-ug-ui-MacBookPro`, 계정 `wook`, `https://hion.cc`)이고 `git push`(main) = 운영 배포다. (이 세션 초반에 내가 "운영은 Vercel"이라고 잘못 적었던 것을 사용자가 정정했고 문서도 고쳤다.)
 
-### ▶ 흰 상품이 연출샷에서 속 빈 것처럼 나오던 문제: AI 초록 마스크 보정 (2026-12-04, 커밋 여부는 git log 확인)
+### ▶ 대표(메인) 4번째 종류 "사용 장면" 추가 (2026-12-04, 커밋 여부·배포 여부는 git log / origin/main 확인)
+- 배경: 사용자가 "수납함 여러 개를 욕실 선반에 놓고 화장품을 담아둔" 식의 사진을 원함(연출샷은 상품 원본을 오려 붙이는 방식이라 불가능). → AI가 첨부 상품 사진을 참고해 상품+소품 장면 전체를 그림. 단독 선택만(누끼+사용 장면 조합 없음). 광고 대표 이미지로는 반려 위험(빨간 경고), AI가 상품을 다시 그려 원본과 달라질 수 있음(경고).
+- 구현: `lib/mainMode.ts`(MainMode 'use', `style_spec.mainUse=true`, `mainRowKind`/`isUseMainSpec`/`wantsUseMain`/`readUseMainSpec`; `isSceneMainSpec`은 그대로 — use 행이 누끼·연출샷으로 오분류되지 않게 교체·삭제·retry·edit 모두 `mainRowKind` 기준), `lib/outputVerifier.ts`(`verifyProductMatch`/`judgeMatch`에 `sceneUse` 옵션: 상품 개수·소품·배경 차이는 무시하고 종류·모양·색·부품만 비교, 소품/배경 글자·로고 `hasText`면 불합격. sceneUse 없으면 기존과 바이트 동일 → detail-pages 영향 없음), `lib/styledThumbnail.ts`(`generateUseSceneMainImage`: 외형 명세 1회 → 생성 → 검증 → 틀리면 틀린 점 알려 1회 재생성 → 그래도 다르면 `generateStagedMainImage`로 원본 사진을 상품 중심 정사각 크롭), `actions.ts`(`runUseMainGeneration`/`insertAndGenerateUseMain`, 배치·retry·edit·keepMainSubjectOnly 분기), `ThumbnailStudio.tsx`(라디오·경고·태그).
+- 프롬프트 요점: 글자/로고 금지, 소품은 로고·글자·라벨 없는 무지 용기만(실제 브랜드 로고 금지 — 참고 사진에 La Mer/Aesop 로고가 있었음), 같은 상품 여러 개 배치 가능하나 외형·색·부품은 원본과 동일, 정면 살짝 위 시점. 인기상품에서 배운 소품(`brief.props`)은 사용 안 함. `removeOverlays` 금지(모자이크 방지).
+- 시간 예산: 사용 장면 시작 한도 145초(`USE_START_DEADLINE_MS`), 재생성 한도 165초(`USE_RETRY_DEADLINE_MS`, 넘으면 재생성 안 하고 원본 크롭). 서버 maxDuration 280초 안에 들도록 추정한 값 — 실측 아님. 색상당 AI 호출 약 3~6회(명세 1, 생성 1~2, 검사 1~2, 대체 시 bbox 1). 색상 2개까지 권장.
+- 수정/다시 생성: 요청은 `style_spec.note`에 누적(뒤에서 600자 보존)하고 장면 설명 300자 + 최신 요청 300자로 따로 잘라 프롬프트에 넣음(합쳐 자르면 새 요청이 잘리는 버그를 리뷰에서 잡아 고침). 수정은 AI 완성본을 고치지 않고 원본 사진으로 재생성+검증.
+- 패키지(세트): 사용 장면 미지원 — 패키지만 만들기면 오류, 함께면 패키지 메인 생략+안내.
+- 확인함: tsc 통과, 순수 로직 시험 40항목(모드 파싱·교체 대상·정렬·spec 보존·judgeMatch·generateWithVerification 가짜 deps), 독립 리뷰 1회(높음 지적 없음, 중간 2·낮음 2 반영). **못 확인(중요)**: 실제 Gemini 생성 품질(소품 로고 없음·상품 외형 일치), 검증기 `hasText` 오탐률·대체(원본 크롭) 발생 빈도, 실제 소요 시간, Supabase 저장, 화면 클릭.
+- 알려진 한계: 대체 시 원본 사진 속 글자·로고는 남음. `addThumbnailImage`(한 장씩)는 메인 행 전부 삭제(사용 장면 포함). 성공한 사용 장면 카드에 "다시 생성" 버튼 없음(일괄 생성에서 사용 장면만 다시 / "수정"). Gemini fetch에 타임아웃 없음(연출샷과 동일). `actions.ts`의 `mainMode` 옛 주석("패키지 메인에는 적용하지 않는다")은 패키지 연출샷 적용 이후 사실과 다름.
+- 사용자 확인 순서: ① 기본(누끼) 기존과 동일 ② 사용 장면 선택 시 빨간 경고·패키지 안내 ③ 수납함 사진 + 장면 설명(예: "욕실 수납장 선반 위에 수납함 3개, 화장품 병·튜브를 담아둠, 로고 없음")으로 생성 → 상품 외형·소품 로고 확인 ④ 대체되면 카드 ⚠ 문구 ⑤ 한쪽만 다시 만들 때 다른 종류 행 유지 ⑥ 수정/다시 생성이 사용 장면으로 재생성되는지.
+
+### ▶ 흰 상품이 연출샷에서 속 빈 것처럼 나오던 문제: AI 초록 마스크 보정 (2026-12-04, 배포됨 7bf4010; 이어서 연출샷 배경 프롬프트 수정 bb02371 배포됨)
 - 증상: 흰 수납함 등 흰 상품이 연출샷 합성에서 속이 투명(배경이 비침)해 허옇게/비어 보임. 원인: `removeWhiteBackgroundEdge`(가장자리 flood fill)가 흰 상품 몸통 안으로 번짐.
 - 사용자 선택(2번): Gemini에게 "배경만 초록으로 칠한 같은 이미지"를 만들게 해 **마스크로만** 쓰고, 상품 RGB는 원본 그대로(AI가 상품을 다시 그리지 않음 → CLAUDE.md 원칙 유지).
 - 구현: 새 `lib/aiMask.ts`(순수 함수, Gemini 호출은 주입) + `lib/imageProcessing.ts`(`cutoutProductPhoto` 옵션 `aiMask`, `requestAiProductMask`, `refineFloodCutout`) + `lib/styledThumbnail.ts`(`cachedCutout`이 `aiMask:true`, 캐시 키 `:m`). 즉 연출샷(메인/추가 이미지 장면 합성) 경로에만 적용, 누끼(흰 배경 광고용) 경로는 변경 없음.

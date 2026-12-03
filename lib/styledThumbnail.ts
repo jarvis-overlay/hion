@@ -19,6 +19,7 @@ import { fetchCoupangBestsellers, fetchCoupangGalleryImageUrls } from '@/lib/bri
 import {
   fetchImageFromUrl,
   describeProductAppearance,
+  generateStagedMainImage,
   geminiErrorMessage,
   cutoutProductPhoto,
   ensureKoreanFontRegistered,
@@ -28,6 +29,7 @@ import {
   VISION_MODEL,
   THUMBNAIL_SIZE,
 } from '@/lib/imageProcessing';
+import { generateWithVerification, verifyProductMatch } from '@/lib/outputVerifier';
 
 export type ShotLayout = 'caption' | 'bullets' | 'badge';
 
@@ -723,6 +725,87 @@ export async function generateSceneMainImage(input: {
     cachedCutout(input.productImage, !!input.readyCutout),
   ]);
   return placeCutoutOnScene(scene, cutout, 'bottom', { x: 0.05 * S, y: 0.05 * S, w: 0.9 * S, h: 0.9 * S });
+}
+
+// 대표(메인) "사용 장면": AI가 첨부 사진을 참고해 상품 여러 개 + 일반 소품까지 포함한 생활 장면 전체를 그린다(상품도 AI가 다시 그림).
+// 그래서 만든 뒤 원본과 대조 검증하고(verifyProductMatch sceneUse), 2번 다 다르면 원본 사진을 상품 중심으로 크롭한 그림으로 대체한다.
+// 후처리 removeOverlays는 쓰지 않는다(소품·수납함을 글자로 잘못 짚어 모자이크가 생김).
+async function requestUseScene(input: {
+  productImage: { buffer: Buffer; mimeType: string };
+  brief: Pick<StyleBrief, 'background' | 'props' | 'lighting'>;
+  productName?: string | null;
+  hint?: string | null;
+  appearanceSpec: string | null;
+  fixNote: string | null;
+}): Promise<Buffer> {
+  const apiKey = requireEnv('GEMINI_API_KEY');
+  const hint = (input.hint || '').trim().slice(0, 700); // 호출 쪽에서 장면 설명 300 + 수정 요청 300으로 이미 나눠 잘라 보낸다
+  const name = (input.productName || '').trim().slice(0, 120);
+  const sceneText = hint || `${name || '첨부 사진의 상품'}이(가) 실제로 쓰이는 가장 자연스러운 생활 공간`;
+  const instruction = `${NO_TEXT_RULE}
+
+${FIDELITY_RULE}${input.appearanceSpec ? `\n\n[상품 외형 명세 - 결과물 속 상품은 반드시 이 명세와 일치해야 합니다]\n${input.appearanceSpec}` : ''}${input.fixNote ? `\n\n${input.fixNote}` : ''}
+
+첨부 사진의 상품이 실제로 쓰이는 **사용 장면** 한 컷을 정사각형(1:1) 일반 상품 사진으로 그려주세요. 장면: ${sceneText}. 같은 상품을 장면에 맞게 **여러 개 배치해도 됩니다**. 단 각 상품의 외형·색·부품·비율은 첨부 사진과 완전히 같아야 하고 다른 색·변형·새 디자인은 금지입니다. 상품이 장면의 주인공으로 크고 또렷하게 보여야 합니다.
+
+소품 규칙: 소품(수납함·선반·화장품 병·튜브·용기 등)은 브랜드 로고·글자·그림·라벨이 없는 무지(단색) 일반 용기로만 그리세요. 실제 브랜드·캐릭터 로고, 의미 있는 글자는 금지입니다. 소품이 상품보다 눈에 띄지 않게 하세요.
+
+분위기 참고(장면 설명이 우선): 배경 ${input.brief.background || '(없음)'}, 조명/색감 ${input.brief.lighting || '(없음)'}
+
+카메라는 정면에서 살짝 위. 가장자리가 잘리지 않게 상품이 화면 안에 완전히 들어오게 하세요.`;
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${IMAGE_GEN_MODEL}:generateContent?key=${apiKey}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              { inlineData: { mimeType: input.productImage.mimeType, data: input.productImage.buffer.toString('base64') } },
+              { text: instruction },
+            ],
+          },
+        ],
+        generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
+      }),
+    }
+  );
+  const json = await res.json();
+  if (!res.ok) throw new Error(geminiErrorMessage(json?.error?.message, res.status, `Gemini 이미지 생성 오류 (HTTP ${res.status})`));
+  const part = (json.candidates?.[0]?.content?.parts || []).find((p: any) => p.inlineData?.data);
+  if (!part) throw new Error('이미지 생성 결과를 받지 못했어요. 다시 시도해주세요.');
+  return sharp(Buffer.from(part.inlineData.data, 'base64'))
+    .resize({ width: THUMBNAIL_SIZE, height: THUMBNAIL_SIZE, fit: 'cover' })
+    .jpeg({ quality: 92 })
+    .toBuffer();
+}
+
+export async function generateUseSceneMainImage(input: {
+  productImage: { buffer: Buffer; mimeType: string };
+  brief: Pick<StyleBrief, 'background' | 'props' | 'lighting'>;
+  productName?: string | null;
+  hint?: string | null;
+  deadlineAt?: number; // 이 시각이 지나면 두 번째 생성은 하지 않고 바로 원본 크롭으로 대체
+}): Promise<{ buffer: Buffer; result: 'ok' | 'skipped' | 'retried' | 'fallback'; issues: string[] }> {
+  const appearanceSpec = await describeProductAppearance(input.productImage).catch(() => null);
+  const productHint = input.productName ? `상품명: ${input.productName}` : null;
+  return generateWithVerification({
+    generate: (fixNote, attempt) => {
+      // 두 번째 이후 생성에서 던지면 generateWithVerification이 원본 크롭 대체로 넘어간다 (첫 생성 실패만 오류)
+      if (attempt > 1 && input.deadlineAt && Date.now() > input.deadlineAt) throw new Error('시간 제한');
+      return requestUseScene({
+        productImage: input.productImage,
+        brief: input.brief,
+        productName: input.productName,
+        hint: input.hint,
+        appearanceSpec,
+        fixNote,
+      });
+    },
+    verify: (g) => verifyProductMatch(input.productImage, g, { productHint, sceneUse: true }),
+    fallback: async () => (await generateStagedMainImage(input.productImage)).buffer,
+  });
 }
 
 export async function generateStyledAdditionalImage(input: {

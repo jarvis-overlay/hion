@@ -25,11 +25,16 @@ import {
   parseMainMode,
   wantsCutoutMain,
   wantsSceneMain,
+  wantsUseMain,
   pickMainRowsToReplace,
   packageLabelBadgeVariants,
   readSceneMainSpec,
+  readUseMainSpec,
   isSceneMainSpec,
+  isUseMainSpec,
+  mainRowKind,
   type SceneMainSpec,
+  type UseMainSpec,
 } from '@/lib/mainMode';
 import { parsePackages, packageLabel, sameColor } from '@/lib/thumbnailPackage';
 import { placeCountBadge } from '@/lib/packageCompose';
@@ -42,6 +47,7 @@ import {
   MAX_REFERENCE_IMAGES,
   generateStyledAdditionalImage,
   generateSceneMainImage,
+  generateUseSceneMainImage,
   STYLE_BRIEF_TTL_MS,
   DEFAULT_STYLE_BRIEF,
   type StyleBrief,
@@ -512,6 +518,103 @@ async function insertAndGenerateSceneMain(
   return runSceneMainGeneration(supabase, imageId, projectId, source, spec);
 }
 
+// 대표(메인) 사용 장면: AI가 원본 사진을 참고해 상품 여러 개 + 일반 소품까지 포함한 장면 전체를 그린다.
+// 상품도 AI가 다시 그리므로 원본과 대조 검증하고, 2번 다 다르면 원본 사진 크롭으로 대체한 뒤 카드에 경고(error 컬럼)를 남긴다.
+// 첫 생성 자체가 실패하면 누끼 등으로 대신 만들지 않고 행에 한국어 오류를 남겨 "다시 생성"할 수 있게 한다.
+async function runUseMainGeneration(
+  supabase: ReturnType<typeof createClient>,
+  imageId: string,
+  projectId: string,
+  productImage: { buffer: Buffer; mimeType: string },
+  spec: UseMainSpec,
+  deadlineAt?: number
+): Promise<{ error: string } | { success: true; url: string; warning?: string }> {
+  try {
+    let result: Awaited<ReturnType<typeof generateUseSceneMainImage>>;
+    try {
+      result = await generateUseSceneMainImage({
+        productImage,
+        brief: spec.scene,
+        productName: spec.productName,
+        // 장면 설명(hint)과 사용자가 덧붙인 수정 요청(note)을 함께 장면 지시로 쓴다
+        // 각각 따로 자른다(note는 누적되므로 최신 요청이 남게 뒤에서 자름) - 합쳐서 한 번에 자르면 새 요청이 잘린다
+        hint: [(spec.scene.hint || '').slice(0, 300), (spec.note || '').slice(-300)].filter((s) => s.trim()).join('\n') || null,
+        deadlineAt,
+      });
+    } catch (e: any) {
+      const m = String(e?.message || e);
+      // 영어 시스템 오류(네트워크 등)는 한국어 안내를 붙인다
+      throw new Error(/[가-힣]/.test(m) ? m : `사용 장면을 만들지 못했어요 (${m}). 잠시 후 다시 생성해주세요.`);
+    }
+    let warning: string | undefined;
+    if (result.result === 'fallback') {
+      const why = result.issues.length > 0 ? ` (${result.issues.slice(0, 2).join(' / ')})` : '';
+      warning = `⚠ AI 결과가 원본과 다르거나 글자·로고가 보여서${why} 원본 사진을 상품 중심으로 잘라 썼어요. 사진 속 글자·로고는 지우지 못해요.`;
+    } else if (result.result === 'skipped') {
+      warning = '⚠ 원본과 같은 상품인지 자동 검사를 하지 못했어요. 원본 사진과 꼭 비교해 확인해주세요.';
+    }
+    const outPath = `thumbnails/${projectId}/${imageId}-output.jpg`;
+    await archiveOutput(supabase, BUCKET, outPath);
+    const { error: upErr } = await supabase.storage.from(BUCKET).upload(outPath, await enforceThumbnailSize(result.buffer), {
+      contentType: 'image/jpeg',
+      upsert: true,
+    });
+    if (upErr) throw new Error(`사용 장면을 저장하지 못했어요 (${upErr.message})`);
+    const outputUrl = supabase.storage.from(BUCKET).getPublicUrl(outPath).data.publicUrl + `?v=${Date.now()}`;
+
+    const { error: updateErr } = await supabase
+      .from('thumbnail_images')
+      .update({ output_image_url: outputUrl, error: warning || null })
+      .eq('id', imageId);
+    if (updateErr) throw new Error(`사용 장면을 저장하지 못했어요 (${updateErr.message})`);
+    revalidatePath(PATH);
+    return { success: true, url: outputUrl, ...(warning ? { warning } : {}) };
+  } catch (e: any) {
+    const message = e?.message || String(e);
+    await supabase.from('thumbnail_images').update({ error: message }).eq('id', imageId);
+    revalidatePath(PATH);
+    return { error: message };
+  }
+}
+
+async function insertAndGenerateUseMain(
+  supabase: ReturnType<typeof createClient>,
+  projectId: string,
+  source: { buffer: Buffer; mimeType: string },
+  spec: UseMainSpec,
+  colorLabel: string | null,
+  sharedInputUrl: string | null = null,
+  deadlineAt?: number
+): Promise<{ error: string } | { success: true; url: string; warning?: string }> {
+  const imageId = randomUUID();
+  let inputImageUrl = sharedInputUrl;
+  if (!inputImageUrl) {
+    const up = await uploadInputPhoto(supabase, projectId, source, imageId);
+    if ('error' in up) return up;
+    inputImageUrl = up.url;
+  }
+  // 사용 장면 표시(style_spec)를 저장하지 못하면 누끼 행처럼 보이게 되어 다시 생성·삭제 규칙이 틀어지므로, 조용히 넘어가지 않고 오류로 알린다
+  const { error: insertErr } = await supabase.from('thumbnail_images').insert({
+    id: imageId,
+    project_id: projectId,
+    kind: 'main',
+    position: 0,
+    input_image_url: inputImageUrl,
+    product_position: 'center',
+    effect_prompt: null,
+    color_label: colorLabel,
+    style_spec: spec,
+  });
+  if (insertErr) {
+    return {
+      error: /style_spec|schema cache|column/i.test(insertErr.message)
+        ? '사용 장면 정보를 저장하지 못했어요 (DB에 style_spec 컬럼이 없어요). 관리자에게 알려주세요.'
+        : `사용 장면을 저장하지 못했어요: ${insertErr.message}`,
+    };
+  }
+  return runUseMainGeneration(supabase, imageId, projectId, source, spec, deadlineAt);
+}
+
 // ---------------------------------------------------------------------------
 // 일괄 생성: 색상(묶음)마다 메인 1장 + 추가 이미지 N장
 // ---------------------------------------------------------------------------
@@ -532,6 +635,10 @@ const MAX_ADDITIONAL = 8;
 // 서버 실행 제한(280초) 안에 응답이 끝나도록, 이 시간이 지나면 아직 시작하지 않은 추가
 // 이미지는 건너뛴다. 건너뛴 만큼은 화면에 안내하고(행도 만들지 않음) 다시 시도하게 한다.
 const BATCH_DEADLINE_MS = 235_000;
+// 사용 장면(메인)은 생성+검사+재생성이 한 색상에 최대 수 분까지 걸릴 수 있어서, 이 시간이 지나면 시작하지 않고
+// (USE_START_DEADLINE_MS), 두 번째 생성은 이 시각(USE_RETRY_DEADLINE_MS)을 넘기면 하지 않고 원본 크롭으로 대체한다.
+const USE_START_DEADLINE_MS = 145_000;
+const USE_RETRY_DEADLINE_MS = 165_000; // 재생성 뒤 검사·원본 크롭 대체·업로드 시간까지 280초 안에 들도록 여유를 둔다
 
 // 한 색상 묶음의 컷별 한국어 문구와 원본 사진별 외형 명세를 준비해서, 만들 이미지
 // 작업 목록을 돌려준다. 컷은 스타일의 컷 목록을 순서대로(모자라면 반복), 원본
@@ -869,12 +976,18 @@ export async function generateThumbnailBatch(
   const mainMode = parseMainMode(formData.get('mainMode'));
   const makeCutoutMain = wantsCutoutMain(mainMode);
   const makeSceneMain = wantsSceneMain(mainMode);
+  // 사용 장면(일반 판매용): AI가 장면 전체를 그림. 단독 선택만 가능, 패키지(세트)에는 쓰지 않는다.
+  const makeUseMain = wantsUseMain(mainMode);
   // 연출샷만 만들 때는 연출컷 유지(staged)를 쓸 일이 없다 (누끼 행에만 적용)
   const stagedMain = stagedRequested && makeCutoutMain;
   // 패키지(세트) 구성: 예) 검정 1 + 회색 1. 색상별 개별 이미지 대신(또는 함께) 그 구성 그대로 담은 이미지를 만든다.
   const parsedPackages = parsePackages(String(formData.get('packages') || '[]'));
   const packages = parsedPackages.packages;
   const packageOnly = formData.get('packageOnly') === '1' && packages.length > 0;
+  // 패키지만 만들면서 사용 장면이면 만들 메인이 하나도 없다 - 비싼 작업(스타일 학습 등)을 하기 전에 막는다
+  if (makeUseMain && packageOnly) {
+    return { error: '사용 장면은 패키지(세트)에는 쓸 수 없어요. 패키지는 누끼 또는 연출샷으로 만들어주세요.' };
+  }
   notes.push(...parsedPackages.warnings);
   let brief: StyleBrief = DEFAULT_STYLE_BRIEF;
   let styleKind: 'reference' | 'learned' | 'default' = 'default';
@@ -933,7 +1046,9 @@ export async function generateThumbnailBatch(
   const entries = packageOnly ? [] : allGroups;
   //    모드(누끼/연출샷/둘 다)에 따라 색상마다 행이 1~2개. 기존 메인은 이번에 만드는 종류의 행만 교체한다
   //    (누끼만 다시 -> 연출샷 유지, 연출샷만 다시 -> 누끼 유지).
-  type MainOutcome = { scene: boolean; r: { error: string } | { success: true; url: string; warning?: string } };
+  type MainOutcome = { kind: 'cutout' | 'scene' | 'use'; r: { error: string } | { success: true; url: string; warning?: string } };
+  // 모드 전체에 해당하는 오류(기존 행 확인 실패 등)를 붙일 종류
+  const baseKind: MainOutcome['kind'] = makeCutoutMain ? 'cutout' : makeSceneMain ? 'scene' : 'use';
   const sceneSpecForBatch: SceneMainSpec = {
     mainScene: true,
     scene: {
@@ -944,18 +1059,32 @@ export async function generateThumbnailBatch(
     },
     ...(productName ? { productName } : {}),
   };
+  // 사용 장면: 사용자 메인 프롬프트(mainPrompt)를 장면 설명으로 쓴다
+  const useSpecForBatch: UseMainSpec = {
+    mainUse: true,
+    scene: {
+      background: brief.background,
+      props: brief.props,
+      lighting: brief.lighting,
+      ...(mainPrompt ? { hint: mainPrompt } : {}),
+    },
+    ...(productName ? { productName } : {}),
+  };
   let sceneSkipped = 0;
+  let useSkipped = 0;
   const mainOutcomes = (
     await mapLimit(entries, 2, async ([label, sources]): Promise<MainOutcome[]> => {
       let sel = supabase.from('thumbnail_images').select('id, style_spec').eq('project_id', projectId).eq('kind', 'main');
       sel = label ? sel.eq('color_label', label) : sel.is('color_label', null);
       const { data: existing, error: selErr } = await sel;
       if (selErr) {
-        return [{ scene: !makeCutoutMain, r: { error: `기존 메인 이미지를 확인하지 못했어요: ${selErr.message}` } }];
+        return [{ kind: baseKind, r: { error: `기존 메인 이미지를 확인하지 못했어요: ${selErr.message}` } }];
       }
       const replaceRows = pickMainRowsToReplace(existing || [], mainMode);
-      const replaceCutoutIds = replaceRows.filter((row) => !isSceneMainSpec(row.style_spec)).map((row) => row.id);
-      const replaceSceneIds = replaceRows.filter((row) => isSceneMainSpec(row.style_spec)).map((row) => row.id);
+      // 사용 장면 행이 누끼로 오분류되지 않도록 반드시 mainRowKind로 가른다
+      const replaceCutoutIds = replaceRows.filter((row) => mainRowKind(row.style_spec) === 'cutout').map((row) => row.id);
+      const replaceSceneIds = replaceRows.filter((row) => mainRowKind(row.style_spec) === 'scene').map((row) => row.id);
+      const replaceUseIds = replaceRows.filter((row) => isUseMainSpec(row.style_spec)).map((row) => row.id);
       const cleanupError = (what: string, msg: string) => `기존 ${what}을 정리하지 못했어요 (${msg}). 같은 색상에 이미지가 두 장 생기지 않도록 새로 만들지 않았어요. 다시 시도해주세요.`;
 
       // 연출샷은 AI 호출이 느려서 시간 예산(BATCH_DEADLINE_MS)을 넘겼으면 시작하지 않는다 (누끼는 예산과 무관하게 기존대로)
@@ -965,23 +1094,29 @@ export async function generateThumbnailBatch(
         return [];
       }
 
+      // 사용 장면: 생성+검사+재생성이 오래 걸려서 시간 예산을 넘겼으면 시작하지 않고 기존 사용 장면도 지우지 않는다
+      if (makeUseMain && Date.now() - startedAt > USE_START_DEADLINE_MS) {
+        useSkipped++;
+        return [];
+      }
+
       // 이번에 교체할 누끼류 행을 먼저 지운다. 못 지우면 이 색상은 새로 만들지 않는다(이중 행 방지)
       if (replaceCutoutIds.length > 0) {
         const { error: delErr } = await supabase.from('thumbnail_images').delete().in('id', replaceCutoutIds);
-        if (delErr) return [{ scene: !makeCutoutMain, r: { error: cleanupError('메인', delErr.message) } }];
+        if (delErr) return [{ kind: baseKind, r: { error: cleanupError('메인', delErr.message) } }];
       }
 
       // "둘 다"는 원본 사진을 한 번만 올려서 두 행이 같은 input_image_url을 쓴다
       let sharedInputUrl: string | null = null;
       if (makeCutoutMain && makeSceneMain) {
         const up = await uploadInputPhoto(supabase, projectId, sources[0], randomUUID());
-        if ('error' in up) return [{ scene: false, r: { error: up.error } }];
+        if ('error' in up) return [{ kind: 'cutout', r: { error: up.error } }];
         sharedInputUrl = up.url;
       }
       const out: MainOutcome[] = [];
       if (makeCutoutMain) {
         out.push({
-          scene: false,
+          kind: 'cutout',
           r: await insertAndGenerateImage(supabase, projectId, 'main', 0, sources[0], 'center', mainPrompt, label, stagedMain, sharedInputUrl),
         });
       }
@@ -991,29 +1126,56 @@ export async function generateThumbnailBatch(
           sceneSkipped++;
         } else if (replaceSceneIds.length > 0) {
           const { error: delErr } = await supabase.from('thumbnail_images').delete().in('id', replaceSceneIds);
-          if (delErr) out.push({ scene: true, r: { error: cleanupError('연출샷', delErr.message) } });
-          else out.push({ scene: true, r: await insertAndGenerateSceneMain(supabase, projectId, sources[0], sceneSpecForBatch, label, sharedInputUrl) });
+          if (delErr) out.push({ kind: 'scene', r: { error: cleanupError('연출샷', delErr.message) } });
+          else out.push({ kind: 'scene', r: await insertAndGenerateSceneMain(supabase, projectId, sources[0], sceneSpecForBatch, label, sharedInputUrl) });
         } else {
-          out.push({ scene: true, r: await insertAndGenerateSceneMain(supabase, projectId, sources[0], sceneSpecForBatch, label, sharedInputUrl) });
+          out.push({ kind: 'scene', r: await insertAndGenerateSceneMain(supabase, projectId, sources[0], sceneSpecForBatch, label, sharedInputUrl) });
         }
+      }
+      if (makeUseMain) {
+        // 기존 사용 장면 행만 교체한다 (같은 색상의 누끼·연출샷 행은 유지). 못 지우면 새로 만들지 않는다(이중 행 방지)
+        if (replaceUseIds.length > 0) {
+          const { error: delErr } = await supabase.from('thumbnail_images').delete().in('id', replaceUseIds);
+          if (delErr) {
+            out.push({ kind: 'use', r: { error: cleanupError('사용 장면', delErr.message) } });
+            return out;
+          }
+        }
+        out.push({
+          kind: 'use',
+          r: await insertAndGenerateUseMain(supabase, projectId, sources[0], useSpecForBatch, label, null, startedAt + USE_RETRY_DEADLINE_MS),
+        });
       }
       return out;
     })
   ).flat();
   const mainResults = mainOutcomes.map((o) => o.r);
   const mainOk = mainResults.filter((r) => !('error' in r)).length;
-  const mainErr = mainOutcomes.find((o): o is { scene: false; r: { error: string } } => !o.scene && 'error' in o.r);
+  const mainErr = mainOutcomes.find((o): o is { kind: 'cutout'; r: { error: string } } => o.kind === 'cutout' && 'error' in o.r);
   if (mainErr) notes.push(`메인 이미지 생성 실패: ${mainErr.r.error}`);
-  const sceneErr = mainOutcomes.find((o): o is { scene: true; r: { error: string } } => o.scene && 'error' in o.r);
+  const sceneErr = mainOutcomes.find((o): o is { kind: 'scene'; r: { error: string } } => o.kind === 'scene' && 'error' in o.r);
   if (sceneErr) {
     notes.push(`⚠ 연출샷 메인 생성 실패 (누끼로 대신 만들지 않았어요): ${sceneErr.r.error} - 실패한 카드가 보이면 '다시 생성'으로, 없으면 한 번 더 일괄 생성해주세요.`);
+  }
+  const useErr = mainOutcomes.find((o): o is { kind: 'use'; r: { error: string } } => o.kind === 'use' && 'error' in o.r);
+  if (useErr) {
+    notes.push(`⚠ 사용 장면 메인 생성 실패 (누끼로 대신 만들지 않았어요): ${useErr.r.error} - 실패한 카드가 보이면 '다시 생성'으로, 없으면 한 번 더 일괄 생성해주세요.`);
   }
   if (sceneSkipped > 0) {
     notes.push(`시간 제한으로 연출샷을 건너뛰었어요 (${sceneSkipped}개 색상, 색상 수가 많으면 나눠서 만들어 주세요)`);
   }
+  if (useSkipped > 0) {
+    notes.push(`시간 제한으로 사용 장면을 건너뛰었어요 (${useSkipped}개 색상, 색상 수가 많으면 나눠서 만들어 주세요)`);
+  }
   for (const r of mainResults) if ('warning' in r && r.warning) notes.push(r.warning);
   if (makeSceneMain && !makeCutoutMain && stagedRequested) {
     notes.push('연출샷만 만들어서 "패션 연출컷 유지" 설정은 적용하지 않았어요 (누끼 메인에만 적용돼요).');
+  }
+  if (makeUseMain && stagedRequested) {
+    notes.push('사용 장면만 만들어서 "패션 연출컷 유지" 설정은 적용하지 않았어요 (누끼 메인에만 적용돼요).');
+  }
+  if (makeUseMain && packages.length > 0 && !packageOnly) {
+    notes.push('패키지 메인은 만들지 않았어요 (사용 장면은 패키지(세트)에 쓸 수 없어요). 패키지 추가 이미지는 평소처럼 만들어요.');
   }
 
   // 4-2) 패키지 메인: 색상별 사진을 누끼로 따서 정확한 수량만큼 한 장에 배치 (패키지 2개씩 동시에)
@@ -1305,7 +1467,7 @@ export async function generateMoreAdditionalImages(
   return { success: true, ok, total: jobs.length };
 }
 
-// 같은 라벨(패키지 구성)의 메인 행 중 연출샷(scene=true) 또는 누끼류(scene=false)만 지운다. 실패하면 오류 문구를 돌려준다.
+// 같은 라벨(패키지 구성)의 메인 행 중 연출샷(scene=true) 또는 누끼류(scene=false)만 지운다 (사용 장면 행은 어느 쪽도 지우지 않는다). 실패하면 오류 문구를 돌려준다.
 async function deleteMainRowsByLabel(
   supabase: ReturnType<typeof createClient>,
   projectId: string,
@@ -1319,7 +1481,7 @@ async function deleteMainRowsByLabel(
     .eq('kind', 'main')
     .in('color_label', Array.isArray(label) ? label : [label]);
   if (error) return error.message;
-  const ids = (data || []).filter((r: any) => isSceneMainSpec(r.style_spec) === scene).map((r: any) => r.id as string);
+  const ids = (data || []).filter((r: any) => mainRowKind(r.style_spec) === (scene ? 'scene' : 'cutout')).map((r: any) => r.id as string);
   if (ids.length === 0) return null;
   const { error: delErr } = await supabase.from('thumbnail_images').delete().in('id', ids);
   return delErr ? delErr.message : null;
@@ -1450,7 +1612,7 @@ export async function retryThumbnailImage(
 
   // 배지 있는 패키지 메인: 다시 만들기도 같은 합성본에 배지를 다시 붙인다 (일반 누끼 방식으로 돌리면 배지가 사라진다)
   const pkRetry = parsePackageLabel(img.color_label);
-  if (img.kind === 'main' && pkRetry.isPackage && pkRetry.badge && img.input_image_url && !isSceneMainSpec(img.style_spec)) {
+  if (img.kind === 'main' && pkRetry.isPackage && pkRetry.badge && img.input_image_url && mainRowKind(img.style_spec) === 'cutout') {
     let spec = readBadgeSpec(img.style_spec);
     let summary: string[] = [];
     let handled = !extra;
@@ -1484,6 +1646,22 @@ export async function retryThumbnailImage(
       if (saveErr) return { error: `요청을 저장하지 못했어요: ${saveErr.message}` };
     }
     return runSceneMainGeneration(supabase, imageId, img.project_id, { buffer, mimeType }, sceneSpec);
+  }
+
+  // 대표 사용 장면: 같은 원본 사진으로 장면 전체를 다시 그리고 원본과 대조 검증한다 (누끼·AI 수정 방식으로 새지 않는다).
+  // 요청을 적었으면 장면 요청으로 덧붙인다.
+  if (img.kind === 'main' && isUseMainSpec(img.style_spec)) {
+    let useSpec = readUseMainSpec(img.style_spec);
+    if (!useSpec) return { error: '사용 장면 설정을 읽지 못했어요. 이미지를 삭제하고 다시 만들어주세요.' };
+    if (extra) {
+      useSpec = { ...useSpec, note: [useSpec.note, extra].filter(Boolean).join('\n').slice(-600) };
+      const { error: saveErr } = await supabase
+        .from('thumbnail_images')
+        .update({ style_spec: useSpec, effect_prompt: extra })
+        .eq('id', imageId);
+      if (saveErr) return { error: `요청을 저장하지 못했어요: ${saveErr.message}` };
+    }
+    return runUseMainGeneration(supabase, imageId, img.project_id, { buffer, mimeType }, useSpec);
   }
 
   // 스타일 적용으로 만들었던 이미지는 같은 컷/문구로 다시 만든다 (누끼 방식으로
@@ -1610,7 +1788,7 @@ export async function editThumbnailImage(
 
   // 패키지 메인의 수량 배지 수정(크기·위치·색·모양·표기·빼기)은 AI가 아니라 코드로 다시 합성한다
   const pk = parsePackageLabel(img.color_label);
-  if (img.kind === 'main' && pk.isPackage && pk.badge && img.input_image_url && !isSceneMainSpec(img.style_spec)) {
+  if (img.kind === 'main' && pk.isPackage && pk.badge && img.input_image_url && mainRowKind(img.style_spec) === 'cutout') {
     const cur = readBadgeSpec(img.style_spec);
     const parsed = parseBadgeEdit(prompt, cur);
     if (parsed.relevant) {
@@ -1621,6 +1799,33 @@ export async function editThumbnailImage(
         };
       }
       return applyBadgeSpec(supabase, img, parsed.spec, pk, prompt, parsed.summary);
+    }
+  }
+
+  // 대표 사용 장면: AI 완성본을 고치지 않고, 요청을 장면 요청(note)에 덧붙여 원본 사진으로 장면 전체를 다시 만들고 원본과 대조 검증한다.
+  if (img.kind === 'main' && isUseMainSpec(img.style_spec)) {
+    if (!img.input_image_url) return { error: '원본 사진이 없어서 사용 장면을 다시 만들 수 없어요. 이미지를 삭제하고 다시 만들어주세요.' };
+    const useSpec = readUseMainSpec(img.style_spec);
+    if (!useSpec) return { error: '사용 장면 설정을 읽지 못했어요. 이미지를 삭제하고 다시 만들어주세요.' };
+    try {
+      const src = await fetchImageFromUrl(img.input_image_url);
+      const reqText = prompt.trim().slice(0, 400);
+      // 누적 요청은 최신이 남게 뒤에서 600자로 자른다
+      const nextSpec: UseMainSpec = { ...useSpec, note: [useSpec.note, reqText].filter(Boolean).join('\n').slice(-600) };
+      const { error: saveErr } = await supabase
+        .from('thumbnail_images')
+        .update({ style_spec: nextSpec, effect_prompt: prompt })
+        .eq('id', imageId);
+      if (saveErr) return { error: `요청을 저장하지 못했어요: ${saveErr.message}` };
+      const r = await runUseMainGeneration(supabase, imageId, img.project_id, src, nextSpec);
+      if ('error' in r) return r;
+      return {
+        success: true,
+        url: r.url,
+        message: r.warning || '사용 장면은 AI가 상품을 다시 그려서 모양·색이 달라질 수 있어요. 원본 사진과 꼭 비교해 확인해주세요.',
+      };
+    } catch (e: any) {
+      return { error: e?.message || String(e) };
     }
   }
 
@@ -1696,7 +1901,8 @@ export async function editThumbnailImage(
     // 메인(대표) 이미지는 쿠팡 규정(순백 배경·상품 95% 이상·중앙)에 맞춰야 한다. 배경을 바꾸는 수정은 반영하지 않는다.
     // 연출샷 메인(mainScene)은 일반 판매용이라 흰 배경 검사에서 예외다 (연출컷 유지(staged)와 같은 방식).
     const sceneMainEdit = img.kind === 'main' && isSceneMainSpec(img.style_spec);
-    if (img.kind === 'main' && img.style_spec?.staged !== true && !sceneMainEdit) {
+    // (사용 장면 메인은 위에서 이미 따로 처리하고 돌아갔으므로 여기에는 누끼류만 온다)
+    if (img.kind === 'main' && img.style_spec?.staged !== true && mainRowKind(img.style_spec) === 'cutout') {
       const conformed = await conformMainImage(edited);
       if (!conformed.report.whiteBackground) {
         return {
@@ -1748,6 +1954,9 @@ export async function keepMainSubjectOnly(imageId: string): Promise<{ error: str
     if (error || !img) return { error: error?.message || '이미지를 찾을 수 없어요.' };
     if (!img.input_image_url) return { error: '원본 사진이 없어서 다시 만들 수 없어요.' };
     if (img.style_spec?.shot) return { error: '스타일 컷에는 쓸 수 없어요. 메인 썸네일에서 사용해주세요.' };
+    if (isUseMainSpec(img.style_spec)) {
+      return { error: '사용 장면에는 쓸 수 없어요. 누끼(흰 배경) 메인에서 사용해주세요. 사용 장면은 "다시 생성"으로 새로 만들 수 있어요.' };
+    }
     if (isSceneMainSpec(img.style_spec)) {
       return { error: '연출샷에는 쓸 수 없어요. 누끼(흰 배경) 메인에서 사용해주세요. 연출샷은 "다시 생성"으로 새로 만들 수 있어요.' };
     }
