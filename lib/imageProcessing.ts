@@ -272,12 +272,14 @@ async function removeWhiteBackground(imageBuffer: Buffer): Promise<Buffer> {
 // 배경과 이어진 흰색만 지우는 누끼. removeWhiteBackground는 상품 안쪽의 흰색까지 전부 투명하게 만들어서
 // 하얀 상품이 색 있는 배경 위에서 반투명하게 비쳐 보인다. 이 함수는 사진 가장자리에서 시작해 이어진 흰 영역만
 // 배경으로 보고, 상품 안쪽의 흰색(하얀 플라스틱·흰 천 등)은 그대로 불투명하게 둔다.
-async function removeWhiteBackgroundEdge(imageBuffer: Buffer): Promise<Buffer> {
+// strict=true: 코드로 합성한 순백 배경(패키지)용. 배경 판정을 아주 좁게(거의 255) 해서, 하얀 상품 몸통(240~252)이
+// 외곽선이 약간만 끊겨도 배경과 이어져 통째로 투명해지는 문제(상품 안이 모자이크처럼 비치는 현상)를 막는다.
+async function removeWhiteBackgroundEdge(imageBuffer: Buffer, strict = false): Promise<Buffer> {
   const { data, info } = await sharp(imageBuffer).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
   const { width: W, height: H, channels } = info;
   const N = W * H;
-  const WHITE_LOW = 18;
-  const WHITE_HIGH = 60;
+  const WHITE_LOW = strict ? 4 : 18;
+  const WHITE_HIGH = strict ? 30 : 60;
   const dist = (p: number) => 255 - Math.min(data[p * channels], data[p * channels + 1], data[p * channels + 2]);
   const isBg = (p: number) => data[p * channels + 3] < 24 || dist(p) <= WHITE_LOW;
   const reached = new Uint8Array(N);
@@ -1533,7 +1535,7 @@ export async function cutoutProductPhoto(
   opts: { ready?: boolean } = {}
 ): Promise<Buffer> {
   // 실사 합성(추가 이미지)용이라 상품 안쪽의 흰색은 지우지 않는다(하얀 상품이 반투명해지는 문제)
-  if (opts.ready) return sharp(await removeWhiteBackgroundEdge(productImage.buffer)).trim().toBuffer();
+  if (opts.ready) return sharp(await removeWhiteBackgroundEdge(productImage.buffer, true)).trim().toBuffer();
   const cropped = await cropToProduct(productImage.buffer, productImage.mimeType);
   const cleaned = await cleanProductPhotoForCutout(cropped, productImage.mimeType);
   return sharp(await removeWhiteBackgroundEdge(cleaned.buffer)).trim().toBuffer();
