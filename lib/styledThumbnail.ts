@@ -19,6 +19,7 @@ import { fetchCoupangBestsellers, fetchCoupangGalleryImageUrls } from '@/lib/bri
 import {
   fetchImageFromUrl,
   describeProductAppearance,
+  geminiErrorMessage,
   cutoutProductPhoto,
   ensureKoreanFontRegistered,
   FONT_BOLD,
@@ -625,19 +626,33 @@ export function productPlacement(textPosition: 'top' | 'bottom', size = THUMBNAI
 
 async function generateEmptyScene(input: {
   brief: Pick<StyleBrief, 'background' | 'props' | 'lighting'>;
-  shot: StyleShot;
+  shot?: StyleShot;
   productName?: string | null;
+  // 대표(메인) 연출샷용 구도: 중앙 약 80%를 비우고 바닥/표면이 이어지게. shot 대신 쓴다.
+  mainComposition?: { hint?: string | null };
 }): Promise<Buffer> {
   const apiKey = requireEnv('GEMINI_API_KEY');
-  const area = input.shot.textPosition === 'top' ? '아래쪽 65%' : '위쪽 65%';
-  const instruction = `${NO_TEXT_RULE}
+  let instruction: string;
+  if (input.mainComposition) {
+    const hint = (input.mainComposition.hint || '').trim().slice(0, 300);
+    instruction = `${NO_TEXT_RULE}
+
+쿠팡 상품 페이지 "대표 이미지"의 **배경 장면만** 만들어주세요. 정사각형(1:1).
+**상품은 절대 그리지 마세요**${input.productName ? ` (${input.productName} 및 비슷한 종류의 물건·의류·신발도 그리지 마세요)` : ''}. 나중에 실제 상품 사진을 이 장면의 정중앙에 크게(화면의 약 90%) 따로 합성할 거라, 중앙 약 80% 영역은 상품이 놓일 수 있게 완전히 비워두고 바닥/표면이 자연스럽게 이어지게 하세요. 사람이나 신체 일부도 넣지 마세요.
+- 배경/분위기: ${input.brief.background || '(없음)'}
+- 소품/연출: ${input.brief.props || '(없음)'} (소품은 없어도 되고, 넣더라도 화면 가장자리에 아주 작게만. 상품이 아닌 소품만)
+- 조명/색감: ${input.brief.lighting || '(없음)'}${hint ? `\n- 배경에 대한 사용자 요청(배경·분위기에만 반영하고, 상품은 그리지 마세요): ${hint}` : ''}`;
+  } else {
+    const area = input.shot?.textPosition === 'top' ? '아래쪽 65%' : '위쪽 65%';
+    instruction = `${NO_TEXT_RULE}
 
 쿠팡 상품 페이지 "추가 이미지"의 **배경 장면만** 만들어주세요. 정사각형(1:1).
 **상품은 절대 그리지 마세요**${input.productName ? ` (${input.productName} 및 비슷한 종류의 물건·의류·신발도 그리지 마세요)` : ''}. 나중에 실제 상품 사진을 그 자리에 따로 합성할 거라, ${area} 영역의 가운데는 상품이 놓일 수 있게 비워두고 바닥/표면이 자연스럽게 이어지게 하세요. 사람이나 신체 일부도 넣지 마세요.
 - 배경/분위기: ${input.brief.background || '(없음)'}
 - 소품/연출: ${input.brief.props || '(없음)'} (상품이 아닌 소품만, 가장자리에 작게)
 - 조명/색감: ${input.brief.lighting || '(없음)'}
-장면 참고: ${input.shot.scene}`;
+장면 참고: ${input.shot?.scene || ''}`;
+  }
   const res = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${IMAGE_GEN_MODEL}:generateContent?key=${apiKey}`,
     {
@@ -647,7 +662,7 @@ async function generateEmptyScene(input: {
     }
   );
   const json = await res.json();
-  if (!res.ok) throw new Error(json?.error?.message || `Gemini 이미지 생성 오류 (HTTP ${res.status})`);
+  if (!res.ok) throw new Error(geminiErrorMessage(json?.error?.message, res.status, `Gemini 이미지 생성 오류 (HTTP ${res.status})`));
   const part = (json.candidates?.[0]?.content?.parts || []).find((p: any) => p.inlineData?.data);
   if (!part) throw new Error('배경 장면을 받지 못했어요.');
   return sharp(Buffer.from(part.inlineData.data, 'base64'))
@@ -656,9 +671,14 @@ async function generateEmptyScene(input: {
     .toBuffer();
 }
 
-export async function placeCutoutOnScene(scene: Buffer, cutout: Buffer, textPosition: 'top' | 'bottom'): Promise<Buffer> {
+export async function placeCutoutOnScene(
+  scene: Buffer,
+  cutout: Buffer,
+  textPosition: 'top' | 'bottom',
+  areaOverride?: { x: number; y: number; w: number; h: number } // 없으면 기존 문구 반대편 영역
+): Promise<Buffer> {
   const S = THUMBNAIL_SIZE;
-  const area = productPlacement(textPosition, S);
+  const area = areaOverride || productPlacement(textPosition, S);
   const fitted = await sharp(cutout)
     .resize({ width: Math.round(area.w), height: Math.round(area.h), fit: 'inside' })
     .toBuffer();
@@ -681,6 +701,27 @@ export async function placeCutoutOnScene(scene: Buffer, cutout: Buffer, textPosi
     ])
     .jpeg({ quality: 92 })
     .toBuffer();
+}
+
+// 대표(메인) "연출샷": 상품은 원본 사진에서 딴 누끼 그대로, AI는 배경만 만든다.
+// 글자 오버레이 없음. 실패해도 AI가 상품을 다시 그리는 방식으로 대체하지 않고 오류를 던진다(호출 쪽이 한국어 오류로 기록).
+export async function generateSceneMainImage(input: {
+  productImage: { buffer: Buffer; mimeType: string };
+  brief: Pick<StyleBrief, 'background' | 'props' | 'lighting'>;
+  productName?: string | null;
+  hint?: string | null; // 사용자가 적은 배경 요청
+  readyCutout?: boolean;
+}): Promise<Buffer> {
+  const S = THUMBNAIL_SIZE;
+  const [scene, cutout] = await Promise.all([
+    generateEmptyScene({
+      brief: input.brief,
+      productName: input.productName,
+      mainComposition: { hint: input.hint },
+    }),
+    cachedCutout(input.productImage, !!input.readyCutout),
+  ]);
+  return placeCutoutOnScene(scene, cutout, 'bottom', { x: 0.05 * S, y: 0.05 * S, w: 0.9 * S, h: 0.9 * S });
 }
 
 export async function generateStyledAdditionalImage(input: {

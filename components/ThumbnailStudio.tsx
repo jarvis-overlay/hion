@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, useTransition } from 'react';
 import { shrinkImageForUpload } from '@/lib/clientImage';
+import { sortMainRowsCutoutFirst } from '@/lib/mainMode';
 import {
   createProject,
   deleteProject,
@@ -333,6 +334,10 @@ function ImageCard({
   const [editError, setEditError] = useState<string | null>(null);
   const [editMsg, setEditMsg] = useState<string | null>(null);
   const [isEditPending, startEditTransition] = useTransition();
+  // 대표 이미지 종류: 연출샷(일반 판매용) / 누끼(흰 배경, 광고용). 패키지 메인·연출컷 유지(staged)는 태그를 붙이지 않는다.
+  const isSceneMain = img.kind === 'main' && img.style_spec?.mainScene === true;
+  const isCutoutMain =
+    img.kind === 'main' && !isSceneMain && img.style_spec?.staged !== true && !String(img.color_label || '').startsWith('패키지 ');
   // 실패한 카드를 "다시 생성"할 때 덧붙일 요청(선택)
   const [retryPrompt, setRetryPrompt] = useState('');
 
@@ -465,13 +470,21 @@ function ImageCard({
           className="border border-paperLine bg-white px-2 py-1.5 text-[11px] w-full"
         />
       )}
-      {img.style_spec?.shot ? (
+      {isSceneMain ? (
+        <>
+          <p className="text-[11px] font-semibold text-inkSoft">연출샷 · 일반 판매용</p>
+          <p className="text-[10px] text-red-600 text-center px-1 max-w-[16rem]">광고 대표 이미지로 쓰면 반려 위험</p>
+        </>
+      ) : img.style_spec?.shot ? (
         <p className="text-[11px] text-inkSoft text-center px-1 max-w-[16rem]">
           컷: {img.style_spec.shot.title}
           {img.style_spec.copy?.headline ? ` · "${img.style_spec.copy.headline}"` : ''}
         </p>
       ) : (
-        <p className="text-[11px] text-inkSoft">{POSITION_LABEL[img.product_position as ThumbnailPosition] || '정중앙'}</p>
+        <>
+          {isCutoutMain && <p className="text-[11px] font-semibold text-inkSoft">누끼 · 광고용</p>}
+          <p className="text-[11px] text-inkSoft">{POSITION_LABEL[img.product_position as ThumbnailPosition] || '정중앙'}</p>
+        </>
       )}
       {img.effect_prompt && <p className="text-[10px] text-inkSoft text-center px-1">효과: {img.effect_prompt}</p>}
       <div className="flex gap-2">
@@ -505,7 +518,7 @@ function ImageCard({
             >
               {editing ? '취소' : '수정'}
             </button>
-            {!img.style_spec?.shot && img.input_image_url && (
+            {!img.style_spec?.shot && !isSceneMain && img.input_image_url && (
               <button
                 onClick={handleMainOnly}
                 disabled={isMainOnlyPending}
@@ -561,6 +574,11 @@ function ImageCard({
           >
             {isEditPending ? '수정 중...' : '수정 적용'}
           </button>
+          {isSceneMain && (
+            <p className="text-[10px] text-warn">
+              AI가 이미지를 다시 그려 상품이 달라질 수 있어요. 수정한 뒤 원본 사진과 꼭 비교해 확인해주세요. 상품 그대로 배경만 새로 만들려면 위 &quot;한 번에 만들기&quot;에서 연출샷을 다시 만드세요.
+            </p>
+          )}
           {editError && <p className="text-[10px] text-warn">{editError}</p>}
         </div>
       )}
@@ -657,6 +675,8 @@ function ProjectEditor({
   const [mainPrompt, setMainPrompt] = useState('');
   // 패션의류·잡화: 쿠팡이 연출컷(원본 배경)을 허용하는 카테고리라 메인을 흰 배경으로 바꾸지 않고 원본 사진을 상품 중심으로 잘라 만든다
   const [stagedMain, setStagedMain] = useState(false);
+  // 대표 이미지 종류: 누끼(흰 배경, 광고용, 기본) / 연출샷(일반 판매용, AI가 배경만 만들고 상품은 원본 그대로) / 둘 다
+  const [mainMode, setMainMode] = useState<'cutout' | 'scene' | 'both'>('cutout');
   // 장면을 AI가 학습한 스타일/기본 구성에 맡기지 않고 직접 입력하고 싶을 때
   // ("추가 이미지에다가 프롬프트를 내가 입력할 수 있어야해"라는 요청으로 추가) -
   // 입력하면 모든 추가 이미지가 이 장면 하나로 만들어진다.
@@ -671,6 +691,7 @@ function ProjectEditor({
   // 적어둔 입력(URL·수량·패키지·메모)은 만들기를 돌린 뒤에도 남기고, 돌릴 때마다 기록해서 이전 입력으로 되돌릴 수 있게 한다
   const savedForm = useSavedForm(
     `thumb:${project.id}`,
+    // mainMode는 저장·복원하지 않는다 (새 상품에서 실수로 연출샷만 만드는 것을 막으려고 항상 누끼로 시작)
     { batchUrl, batchCounts, packages, packageOnly, productNote, mainPrompt, stagedMain, customScenePrompt },
     (v) => {
       if (typeof v.mainPrompt === 'string') setMainPrompt(v.mainPrompt);
@@ -757,7 +778,8 @@ function ProjectEditor({
     }));
 
   const images: any[] = project.thumbnail_images || [];
-  const mainImages = images.filter((i) => i.kind === 'main');
+  // 같은 색상에 메인이 둘(누끼·연출샷)일 수 있어서, 누끼가 앞에 오게 정렬한다
+  const mainImages = sortMainRowsCutoutFirst(images.filter((i) => i.kind === 'main'));
   const additionalImages = [...images.filter((i) => i.kind === 'additional')].sort((a, b) => a.position - b.position);
   // 색상 라벨별로 묶어서 보여준다 - 라벨이 없는(null) 기존 데이터는
   // 그대로 "기본" 그룹 하나로 표시돼서 이전 화면과 동일하게 보인다.
@@ -841,6 +863,7 @@ function ProjectEditor({
     fd.set('productNote', productNote.trim());
     fd.set('mainPrompt', mainPrompt.trim());
     if (stagedMain) fd.set('mainStyle', 'staged');
+    fd.set('mainMode', mainMode);
     fd.set('customPrompt', customScenePrompt.trim());
     referenceFiles.forEach((f) => fd.append('referenceImages', f));
     fd.set('packages', JSON.stringify(validPackages.map((p) => ({ items: p.items, additional: p.additional, template: p.template, flip: p.flip, badge: p.badge, badgeShape: p.badgeShape, badgeColor: p.badgeColor }))));
@@ -941,9 +964,14 @@ function ProjectEditor({
     .map((i, idx) => {
       const isMain = i.kind === 'main';
       const color = i.color_label ? `_${i.color_label}` : '';
-      const base = isMain ? `메인${color}` : `추가${String(i.position + 1).padStart(2, '0')}${color}`;
+      const isScene = isMain && i.style_spec?.mainScene === true;
+      // 같은 색상에 누끼·연출샷이 둘 다 있을 때 파일명으로 구분한다 (연출샷은 항상 접미사)
+      const hasScenePeer =
+        isMain && !isScene && mainImages.some((m) => m.style_spec?.mainScene === true && (m.color_label || '') === (i.color_label || ''));
+      const modeSuffix = isScene ? '_연출샷' : hasScenePeer ? '_누끼' : '';
+      const base = isMain ? `메인${color}${modeSuffix}` : `추가${String(i.position + 1).padStart(2, '0')}${color}`;
       const title = isMain
-        ? `메인 썸네일${i.color_label ? ` · ${i.color_label}` : ''}`
+        ? `${isScene ? '메인 연출샷' : '메인 썸네일'}${i.color_label ? ` · ${i.color_label}` : ''}`
         : i.style_spec?.shot?.title
           ? `컷: ${i.style_spec.shot.title}`
           : `추가 이미지 ${i.position + 1}`;
@@ -1291,11 +1319,53 @@ function ProjectEditor({
                   <span className="text-inkSoft">장</span>
                 </div>
               ))}
-              {batchAdditionalTotal + batchColorKeys.length > 12 && (
+              {batchAdditionalTotal + batchColorKeys.length + (mainMode === 'both' ? batchColorKeys.length : 0) > 12 && (
                 <p className="text-[11px] text-warn">
                   한 번에 12장을 넘으면 시간이 오래 걸려 일부가 만들어지지 않을 수 있어요. 색상을 나눠서 생성하는 걸
                   권장해요.
                 </p>
+              )}
+            </div>
+          )}
+          {(batchFiles.length > 0 || batchUrl.trim()) && (
+            <div className="grid gap-1.5 text-[11px] text-inkSoft">
+              <span className="font-semibold">대표(메인) 이미지 종류</span>
+              {(
+                [
+                  { value: 'cutout', label: '누끼 (흰 배경, 광고용 · 기본)', desc: '상품만 오려 순백 배경에 올려요. 쿠팡 광고 대표 이미지 규정에 맞아요.' },
+                  { value: 'scene', label: '연출샷 (일반 판매용)', desc: '상품은 원본 사진 그대로 두고, AI가 배경 장면만 새로 만들어요. 글자·배지는 넣지 않아요.' },
+                  { value: 'both', label: '둘 다', desc: '색상마다 누끼 1장 + 연출샷 1장을 같이 만들어요.' },
+                ] as const
+              ).map((o) => (
+                <label key={o.value} className="flex items-start gap-2">
+                  <input
+                    type="radio"
+                    name="mainMode"
+                    value={o.value}
+                    checked={mainMode === o.value}
+                    onChange={() => setMainMode(o.value)}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    <span className="font-semibold text-ink">{o.label}</span>
+                    <span className="block">{o.desc}</span>
+                  </span>
+                </label>
+              ))}
+              {mainMode !== 'cutout' && (
+                <span className="block">연출샷은 색상당 AI 이미지 1장이 더 들어요.</span>
+              )}
+              {mainMode !== 'cutout' && (
+                <span className="block text-[11px] text-red-600 font-semibold">
+                  ⚠ 연출샷은 쿠팡 광고 대표 이미지로 쓰면 반려될 위험이 커요 (광고 이미지 가이드: 흰 배경, 글자·그래픽 오버레이 금지). 광고에는 &quot;누끼(흰 배경)&quot;를, 연출샷은 일반 판매 페이지용으로만 쓰세요.
+                </span>
+              )}
+              {mainMode !== 'cutout' && batchColorKeys.length >= 3 && (
+                <span className="block">연출샷은 시간이 오래 걸려요. 색상이 3개 이상이면 나눠서 만드는 걸 권장해요.</span>
+              )}
+              <span className="block">패키지(세트) 메인에는 적용되지 않아요.</span>
+              {mainMode === 'scene' && stagedMain && (
+                <span className="block text-warn">연출샷만 만들면 아래 &quot;연출컷 유지&quot;는 적용되지 않아요 (누끼 메인에만 적용돼요).</span>
               )}
             </div>
           )}
@@ -1313,7 +1383,11 @@ function ProjectEditor({
           )}
           {(batchFiles.length > 0 || batchUrl.trim()) && (
             <label className="grid gap-1 text-[11px] font-semibold text-inkSoft">
-              메인 썸네일 프롬프트 (선택 - 메인 썸네일 전체에 적용. 메인은 쿠팡 규정상 흰 배경이라 배경을 바꾸는 요청은 피하세요)
+              {mainMode === 'cutout'
+                ? '메인 썸네일 프롬프트 (선택 - 메인 썸네일 전체에 적용. 메인은 쿠팡 규정상 흰 배경이라 배경을 바꾸는 요청은 피하세요)'
+                : mainMode === 'scene'
+                  ? '메인 연출샷 프롬프트 (선택 - 연출샷의 배경 요청으로 쓰여요. 상품은 원본 그대로예요)'
+                  : '메인 프롬프트 (선택 - 누끼에는 효과 요청으로, 연출샷에는 배경 요청으로 쓰여요. 누끼에서는 배경을 바꾸는 요청은 피하세요)'}
               <textarea
                 value={mainPrompt}
                 onChange={(e) => setMainPrompt(e.target.value)}
@@ -1652,7 +1726,7 @@ function ProjectEditor({
               ? '생성 중... (시간이 좀 걸려요)'
               : usePackageOnly
                 ? `패키지 ${validPackages.length}개 (메인 ${validPackages.length}장 + 추가 ${validPackages.reduce((s, p) => s + p.additional, 0)}장) 한 번에 생성`
-                : `메인 ${batchColorKeys.length}장 + 추가 ${batchAdditionalTotal}장${validPackages.length > 0 ? ` + 패키지 ${validPackages.length}개 (메인 ${validPackages.length}장 + 추가 ${validPackages.reduce((s, p) => s + p.additional, 0)}장)` : ''} 한 번에 생성`}
+                : `메인 ${batchColorKeys.length * (mainMode === 'both' ? 2 : 1)}장 + 추가 ${batchAdditionalTotal}장${validPackages.length > 0 ? ` + 패키지 ${validPackages.length}개 (메인 ${validPackages.length}장 + 추가 ${validPackages.reduce((s, p) => s + p.additional, 0)}장)` : ''} 한 번에 생성`}
           </button>
           {batchResult && <p className="text-[11px] text-accent">{batchResult}</p>}
           {batchNotes.map((n, i) => (
@@ -1762,20 +1836,24 @@ function ProjectEditor({
         {colorGroupKeys.length <= 1 ? (
           mainImages.length > 0 ? (
             <div className="flex flex-wrap gap-4">
-              <ImageCard
-                img={mainImages[0]}
-                size={LARGE}
-                onRetry={(p) => handleRetry(mainImages[0].id, p)}
-                onDelete={() => startTransition(() => deleteThumbnailImage(mainImages[0].id))}
-                busy={isPending && busyId === mainImages[0].id}
-                selected={selectedIds.has(mainImages[0].id)}
-                onToggleSelect={() => toggleSelect(mainImages[0].id)}
-                onPreview={() => openPreview(mainImages[0].id)}
-                onDownload={() => handleDownloadOne(mainImages[0])}
-                downloading={dlBusy === mainImages[0].id}
-              />
+              {/* 메인이 누끼·연출샷 둘일 수 있다 (누끼가 앞) */}
+              {mainImages.map((m) => (
+                <ImageCard
+                  key={m.id}
+                  img={m}
+                  size={LARGE}
+                  onRetry={(p) => handleRetry(m.id, p)}
+                  onDelete={() => startTransition(() => deleteThumbnailImage(m.id))}
+                  busy={isPending && busyId === m.id}
+                  selected={selectedIds.has(m.id)}
+                  onToggleSelect={() => toggleSelect(m.id)}
+                  onPreview={() => openPreview(m.id)}
+                  onDownload={() => handleDownloadOne(m)}
+                  downloading={dlBusy === m.id}
+                />
+              ))}
               <div className="text-xs text-inkSoft self-center">
-                새 사진을 올리면 지금 메인 썸네일을 교체해요.
+                새 사진을 올리면 지금 메인 썸네일을 교체해요 (연출샷이 있어도 함께 지워지고 누끼로 새로 만들어져요).
                 <div className="mt-2">
                   <DraftForm
                     draft={mainDraft}
@@ -1810,23 +1888,29 @@ function ProjectEditor({
         ) : (
           <div className="grid gap-3">
             {colorGroupKeys.map((colorKey) => {
-              const groupMain = mainImages.find((i) => (i.color_label || '') === colorKey);
+              // 같은 색상의 메인은 1~2장 (누끼·연출샷). 누끼가 앞에 오도록 mainImages가 이미 정렬돼 있다
+              const groupMains = mainImages.filter((i) => (i.color_label || '') === colorKey);
               return (
                 <div key={colorKey || '__default__'} className="grid gap-1">
                   <p className="text-xs font-semibold text-accent">색상: {colorKey || '기본'}</p>
-                  {groupMain ? (
-                    <ImageCard
-                      img={groupMain}
-                      size={MEDIUM}
-                      onRetry={(p) => handleRetry(groupMain.id, p)}
-                      onDelete={() => startTransition(() => deleteThumbnailImage(groupMain.id))}
-                      busy={isPending && busyId === groupMain.id}
-                      selected={selectedIds.has(groupMain.id)}
-                      onToggleSelect={() => toggleSelect(groupMain.id)}
-                      onPreview={() => openPreview(groupMain.id)}
-                      onDownload={() => handleDownloadOne(groupMain)}
-                      downloading={dlBusy === groupMain.id}
-                    />
+                  {groupMains.length > 0 ? (
+                    <div className="flex flex-wrap gap-3">
+                      {groupMains.map((groupMain) => (
+                        <ImageCard
+                          key={groupMain.id}
+                          img={groupMain}
+                          size={MEDIUM}
+                          onRetry={(p) => handleRetry(groupMain.id, p)}
+                          onDelete={() => startTransition(() => deleteThumbnailImage(groupMain.id))}
+                          busy={isPending && busyId === groupMain.id}
+                          selected={selectedIds.has(groupMain.id)}
+                          onToggleSelect={() => toggleSelect(groupMain.id)}
+                          onPreview={() => openPreview(groupMain.id)}
+                          onDownload={() => handleDownloadOne(groupMain)}
+                          downloading={dlBusy === groupMain.id}
+                        />
+                      ))}
+                    </div>
                   ) : (
                     <p className="text-xs text-inkSoft">이 색상의 메인이 아직 없어요.</p>
                   )}
