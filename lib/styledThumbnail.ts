@@ -14,7 +14,6 @@
 //      캡션/포인트 목록/배지 중 학습한 방식을 쓴다.
 import sharp from 'sharp';
 import { createHash } from 'crypto';
-import { removeOverlays } from '@/lib/overlayCleanup';
 import { createCanvas } from 'canvas';
 import { fetchCoupangBestsellers, fetchCoupangGalleryImageUrls } from '@/lib/brightdata';
 import {
@@ -756,12 +755,14 @@ ${note}` : ''}${
   if (!imagePart) {
     throw new Error('이미지 생성 결과를 받지 못했어요. 다시 시도해주세요.');
   }
-  let base: Buffer = await sharp(Buffer.from(imagePart.inlineData.data, 'base64'))
+  const base: Buffer = await sharp(Buffer.from(imagePart.inlineData.data, 'base64'))
     .resize({ width: THUMBNAIL_SIZE, height: THUMBNAIL_SIZE, fit: 'cover' })
     .jpeg({ quality: 92 })
     .toBuffer();
-  // AI가 원본 사진의 글자/아이콘을 다시 그려 넣는 경우를 검사해서 코드로 지운다 (문구는 이후에 우리가 합성)
-  base = (await removeOverlays(base, 'image/jpeg')).buffer;
+  // 주의: 여기서 removeOverlays(글자 위치를 찾아 이미지의 다른 조각으로 덮는 방식)를 쓰지 않는다.
+  // AI가 새로 그린 장면에는 지울 글자가 거의 없는데, 상품 라벨·세면대·수납함 같은 곳을 글자로 잘못 짚으면
+  // 엉뚱한 조각이 반투명 사각형으로 덮여 모자이크처럼 보였다(실사용 캡처). 글자 금지는 프롬프트(NO_TEXT_RULE)로 처리하고,
+  // 문구는 아래에서 코드로 합성한다.
 
   if (!input.copy || !input.copy.headline) return base;
   return overlayThumbnailCopy(base, input.copy, input.shot.textPosition, layout);
