@@ -6,6 +6,15 @@
 
 이 PC = Windows `KW`(Tailscale 100.85.93.4, 사용자 계정 `user`, 프로젝트 `C:\Users\user\Desktop\py\hion`). 아래 "원격 접속" 절들에 나오는 `DESKTOP-2NH6PEF`(100.103.130.85, jarvis)는 **다른 윈도우 PC**다. 운영 서버는 **맥북**(`gim-ug-ui-MacBookPro`, 계정 `wook`, `https://hion.cc`)이고 `git push`(main) = 운영 배포다. (이 세션 초반에 내가 "운영은 Vercel"이라고 잘못 적었던 것을 사용자가 정정했고 문서도 고쳤다.)
 
+### ▶ 대표(메인) 썸네일 "누끼 / 연출샷 / 둘 다" 선택 (2026-12-04, 브랜치 claude/hion-project-continue-0ffe3c, **main 미머지·Preview 확인 전**)
+- 한 번에 만들기에 "메인 종류"(누끼 기본 / 연출샷 / 둘 다). 연출샷 = 원본 사진에서 딴 상품 그대로 + Gemini는 배경만(`generateSceneMainImage`, 상품 약 90% 정중앙, 글자 없음). 연출샷 선택 시 빨간 경고("광고 대표 이미지로 쓰면 반려 위험"), 카드 태그 "누끼 · 광고용"/"연출샷 · 일반 판매용". 모드는 `style_spec.mainScene`(마이그레이션 없음, `style_spec.shot`은 쓰지 말 것 — retry/edit가 추가 이미지 경로로 샘). 로직 모음: `lib/mainMode.ts`.
+- 둘 다 = 색상마다 메인 행 2개(같은 color_label·input_image_url). 이번 모드의 행만 교체. 연출샷 배경 실패 시 누끼로 대체하지 않고 그 행에 한국어 오류. 메인 단계에도 235초 시간 예산 검사(초과 시 연출샷만 건너뜀). 자동저장은 mainMode 복원 안 함(항상 누끼로 시작).
+- 사용자 결정: 연출샷 메인 AI 수정은 허용(상품이 달라질 수 있다는 안내 표시), 패키지(세트) 메인엔 미적용, staged와 공존(연출샷 단독이면 staged 무시).
+- 확인함: tsc 통과(메인 저장소 node_modules 정션 사용), placeCutoutOnScene 기본 호출 바이트 동일·영역 인자 시 90% 중앙(단색 장면 시험), 모드별 행 교체 로직 단위 시험, 독립 리뷰 1회+재검증(높음 지적 없음). **못 확인**: 실제 Gemini 배경 품질(중앙 비우기·글자 없음), Supabase 저장·삭제, 화면 클릭, 소요 시간·비용.
+- 사용자 확인 순서(Preview 또는 운영): ① 기본(누끼)이 기존과 같은지 ② 연출샷 선택 시 빨간 경고 ③ 둘 다 생성 → 카드 2개·태그 ④ 연출샷 실패 카드 "다시 생성" ⑤ 추가 이미지 "더 만들기" ⑥ 한쪽만 다시 만들 때 다른 쪽 유지.
+- 알려진 한계/범위 밖: `addThumbnailImage`(한 장씩 직접 만들기) 메인 교체는 kind=main 전부 삭제(연출샷도 지워짐). 성공한 연출샷 카드엔 "다시 생성" 버튼이 없음(일괄 생성에서 연출샷만 다시). 한 사진에 여러 색이 있으면 연출샷은 colorHint 미적용.
+- 참고: 이 워크트리에서 tsc를 돌리려면 `node_modules`를 메인 저장소의 `node_modules`로 정션 연결(PowerShell New-Item -ItemType Junction). 지울 땐 `cmd /c rmdir node_modules`, rm -rf 금지.
+
 ### ▶ 개발 체계 변경 (2026-11-25, 이 세션)
 - 회사용 키트(`claude-dev-system-kit-personal.zip`)를 hion용으로 개인화해 `tools/dev-system/`에 넣음. 기존 `/build`와 `.claude/agents/`(5개)는 삭제하고 `/dev`·`/resume`·`/handover`·`/project-setup` + 에이전트 4개(`dev-planner`·`dev-implementer`·`dev-reviewer`·`dev-verifier`)로 대체. 규칙은 `CLAUDE.md` "개발 체계".
 - 가드 훅은 프로젝트 `.claude/dev-system.json`(`allow_main_push: true`)을 읽어 main 푸시를 허용(강제 푸시·`--no-verify`·`git add -A`·시크릿 스테이징은 계속 차단). 이 파일이 없는 프로젝트는 main 푸시가 차단됨.
