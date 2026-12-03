@@ -6,6 +6,17 @@
 
 이 PC = Windows `KW`(Tailscale 100.85.93.4, 사용자 계정 `user`, 프로젝트 `C:\Users\user\Desktop\py\hion`). 아래 "원격 접속" 절들에 나오는 `DESKTOP-2NH6PEF`(100.103.130.85, jarvis)는 **다른 윈도우 PC**다. 운영 서버는 **맥북**(`gim-ug-ui-MacBookPro`, 계정 `wook`, `https://hion.cc`)이고 `git push`(main) = 운영 배포다. (이 세션 초반에 내가 "운영은 Vercel"이라고 잘못 적었던 것을 사용자가 정정했고 문서도 고쳤다.)
 
+### ▶ 흰 상품이 연출샷에서 속 빈 것처럼 나오던 문제: AI 초록 마스크 보정 (2026-12-04, 커밋 여부는 git log 확인)
+- 증상: 흰 수납함 등 흰 상품이 연출샷 합성에서 속이 투명(배경이 비침)해 허옇게/비어 보임. 원인: `removeWhiteBackgroundEdge`(가장자리 flood fill)가 흰 상품 몸통 안으로 번짐.
+- 사용자 선택(2번): Gemini에게 "배경만 초록으로 칠한 같은 이미지"를 만들게 해 **마스크로만** 쓰고, 상품 RGB는 원본 그대로(AI가 상품을 다시 그리지 않음 → CLAUDE.md 원칙 유지).
+- 구현: 새 `lib/aiMask.ts`(순수 함수, Gemini 호출은 주입) + `lib/imageProcessing.ts`(`cutoutProductPhoto` 옵션 `aiMask`, `requestAiProductMask`, `refineFloodCutout`) + `lib/styledThumbnail.ts`(`cachedCutout`이 `aiMask:true`, 캐시 키 `:m`). 즉 연출샷(메인/추가 이미지 장면 합성) 경로에만 적용, 누끼(흰 배경 광고용) 경로는 변경 없음.
+- 절차: ①`isSuspectWhiteProduct`(저채도·밝은 불투명 픽셀 ≥55% 이고 평균 휘도≥215 또는 채움률<0.55)일 때만 AI 호출 — 색 있는 상품은 호출 0회 ②흰 정사각형 패딩 후 전송, 응답 언패딩 ③마스크 추출(g>r+40&&g>b+40이 배경, 작은 점 제거) ④`fillSmallHoles`(상품 0.5% 미만 구멍) ⑤`verifyAiMask`: 윤곽선 정렬(휘도차≤12, 어두운 픽셀 ≥500개 필요), 확실한 상품 픽셀 85% 이상이 마스크 안, 면적 0.9~98%, flood bbox 확장 상자 밖으로 5% 초과 퍼지면 폐기, 배경 흰색 포함 5% 초과 폐기 ⑥`combineAlpha`: 알파 = AI 마스크 ∪ 확실한 상품 픽셀(바깥으로 번지지 않음), 긴 변 1024px로 처리 후 원본 크기로 확대, fetch 60초 타임아웃.
+- **어떤 실패에서도 기존 flood 누끼로 폴백**(한국어 console.warn `[aiMask] ...`). 운영 로그에서 이 문구가 얼마나 자주 나오는지 보면 실제 성공률을 알 수 있음.
+- 확인함: tsc 통과, 가짜 Gemini(fetch 스텁)로 시험 9항목(부분 초록 폐기·색 상품 호출 0회·패딩 정렬·2400px 큰 사진·구멍 메움·타임아웃 폴백) + 기존 6항목 통과, 독립 리뷰 2회(높음 지적 없음, 낮음 지적 1건 반영: refine 전체를 try 안으로).
+- **못 확인(중요)**: 실제 Gemini가 초록 변환·위치/비율 보존을 얼마나 지키는지, 실제 흰 수납함 사진에서 검증 통과율, 맥북(Node 17.3+ 필요: AbortSignal.timeout) 동작. 추가 비용: 의심 상품당 이미지 생성 1회 추가(캐시됨).
+- 알려진 한계: 윤곽선이 거의 없는 순백 상품은 정렬 비교 픽셀 부족으로 계속 폴백. 손잡이·고리 구멍 안 흰색 잔존 가능. 배경 흰색 검사는 bbox 안쪽 오목부(L자 등)를 보지 않음(의도). 폐기 임계값이 속 빈 흰 상품에서 작아 정상 마스크도 폐기될 수 있음(로그 보고 `max(floodArea, bbox면적*0.02)` 하한 고려). 결과 크기가 원본 대비 1~2px 클 수 있음. 그래도 허옇게 보이면 후속: 템플릿을 투명 배경으로 합성(대안 B).
+- 사용자 확인: 흰 수납함 사진으로 연출샷 생성 → 속이 차 보이는지, 안 되면 서버 로그 `[aiMask]` 폐기 사유 확인.
+
 ### ▶ 패키지(세트) 메인에도 "누끼 / 연출샷 / 둘 다" 적용 (2026-12-04, **커밋만, main 미배포**)
 - 패키지 연출샷 = 코드가 만든 패키지 합성본(배지 없음, 상품 개수·색 그대로)을 `generateSceneMainImage(readyCutout:true)`로 배경 장면 위에 올림. 같은 `color_label` + `style_spec.mainScene`(+`readyCutout`, packageOnly면 `sources`). `lib/mainMode.ts`의 `readSceneMainSpec`가 `readyCutout`/`sources`를 보존해야 "요청 적고 다시 생성"이 안 깨짐(중요). 연출샷 교체 삭제는 라벨의 ' 배지' 유무 두 변형(`packageLabelBadgeVariants`)을 모두 대상으로 함.
 - 결정: 연출샷엔 수량 배지 없음(연출샷만+배지 체크면 무시+안내), 패키지 연출샷 AI 수정은 허용+강한 경고, 시간 예산(235초) 초과 시 연출샷만 건너뜀. 패키지 추가 이미지 경로는 변경 없음. `savePackageMain` 삭제는 이제 연출샷 행을 지우지 않고 삭제 오류를 확인(실패 시 새로 안 만듦). 배지 붙은 패키지 메인엔 '누끼 · 광고용' 태그 안 붙임.

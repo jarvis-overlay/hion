@@ -25,6 +25,7 @@ import {
 import { DETAIL_IMAGE_WIDTH, THUMBNAIL_IMAGE_SIZE } from './imageSpecs';
 import { packageGrid } from './thumbnailPackage';
 import { composeTemplate } from './packageCompose';
+import { refineCutoutWithAiMask } from './aiMask';
 import { resolveTemplate, BADGE_STRIP, type TemplateChoice } from './packageTemplates';
 
 function requireEnv(name: string): string {
@@ -1530,13 +1531,68 @@ export async function generatePackageThumbnailDetailed(
 
 // 상품 사진에서 상품만 따낸 투명 배경 PNG. ready=true면 이미 흰 배경에 상품만 있는 이미지(패키지 합성 등)라
 // 크롭/글자 정리(AI) 없이 흰 배경만 제거한다.
+// aiMask=true(실사 합성용 누끼에서만 켠다): 흰 상품이 의심될 때만 AI에게 "배경만 초록으로 칠한" 이미지를 받아
+// 상품 윤곽(알파)을 보정한다. 색은 원본 픽셀 그대로이고, 검증에 실패하거나 오류가 나면 기존 누끼를 그대로 쓴다.
 export async function cutoutProductPhoto(
   productImage: { buffer: Buffer; mimeType: string },
-  opts: { ready?: boolean } = {}
+  opts: { ready?: boolean; aiMask?: boolean } = {}
 ): Promise<Buffer> {
   // 실사 합성(추가 이미지)용이라 상품 안쪽의 흰색은 지우지 않는다(하얀 상품이 반투명해지는 문제)
-  if (opts.ready) return sharp(await removeWhiteBackgroundEdge(productImage.buffer, true)).trim().toBuffer();
+  if (opts.ready) {
+    const flood = await removeWhiteBackgroundEdge(productImage.buffer, true);
+    const out = opts.aiMask ? await refineFloodCutout(productImage.buffer, flood) : flood;
+    return sharp(out).trim().toBuffer();
+  }
   const cropped = await cropToProduct(productImage.buffer, productImage.mimeType);
   const cleaned = await cleanProductPhotoForCutout(cropped, productImage.mimeType);
-  return sharp(await removeWhiteBackgroundEdge(cleaned.buffer)).trim().toBuffer();
+  const flood = await removeWhiteBackgroundEdge(cleaned.buffer);
+  const out = opts.aiMask ? await refineFloodCutout(cleaned.buffer, flood) : flood;
+  return sharp(out).trim().toBuffer();
+}
+
+// flood 누끼를 AI 마스크로 보정 (의심 아님·실패 시 flood 그대로)
+async function refineFloodCutout(whiteBg: Buffer, flood: Buffer): Promise<Buffer> {
+  try {
+    const refined = await refineCutoutWithAiMask({ whiteBg, flood, requestMask: requestAiProductMask });
+    return refined ?? flood;
+  } catch (e: any) {
+    console.warn(`[aiMask] 보정 중 오류, 기존 누끼를 그대로 써요: ${e?.message || e}`);
+    return flood;
+  }
+}
+
+// 흰 배경 + 상품 이미지를 보내 "같은 구도에서 배경(흰색 부분 전부)만 순수 초록(#00FF00)으로 칠한" 이미지를 받는다.
+// 결과는 알파 마스크를 뽑는 데만 쓰고(색은 쓰지 않음), 호출 쪽(refineCutoutWithAiMask)이 위치·면적을 검증한다.
+// squarePng: refineCutoutWithAiMask가 흰 여백으로 정사각형 패딩해서 넘긴 이미지 (결과는 받는 쪽에서 같은 방식으로 역변환한다).
+async function requestAiProductMask(squarePng: Buffer): Promise<Buffer | null> {
+  const apiKey = requireEnv('GEMINI_API_KEY');
+  const instruction =
+    '이 이미지는 정사각형 캔버스 안에 흰 배경 위에 상품이 놓여 있는 사진입니다. 같은 정사각형 캔버스의 같은 구도·크기·위치 그대로, 배경(흰색 부분 전부, 흰 여백과 상품 안쪽의 뚫린 부분 포함)만 순수한 초록색(#00FF00)으로 칠해주세요. 상품은 한 픽셀도 바꾸거나 다시 그리지 말고 그대로 두세요. 새로운 물체·글자·그림자를 추가하지 마세요. 결과는 같은 크기의 정사각형 이미지여야 합니다.';
+  let res: Response;
+  try {
+    res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${IMAGE_GEN_MODEL}:generateContent?key=${apiKey}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: instruction }, { inlineData: { mimeType: 'image/png', data: squarePng.toString('base64') } }] }],
+          generationConfig: { responseModalities: ['TEXT', 'IMAGE'], temperature: 0 },
+        }),
+        signal: AbortSignal.timeout(60_000),
+      }
+    );
+    const json = await res.json();
+    if (!res.ok) {
+      throw new Error(geminiErrorMessage(json?.error?.message, res.status, `Gemini 이미지 생성 오류 (HTTP ${res.status})`));
+    }
+    const imagePart = (json.candidates?.[0]?.content?.parts || []).find((p: any) => p.inlineData?.data);
+    if (!imagePart) return null;
+    return Buffer.from(imagePart.inlineData.data, 'base64');
+  } catch (e: any) {
+    if (e?.name === 'TimeoutError' || e?.name === 'AbortError') {
+      throw new Error('마스크 생성 시간이 초과돼 기존 방식으로 처리했어요');
+    }
+    throw e;
+  }
 }

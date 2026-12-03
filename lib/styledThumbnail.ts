@@ -605,10 +605,11 @@ function textAreaNote(layout: ShotLayout, position: 'top' | 'bottom'): string {
 // 섞이는 등), 상품 자체는 실제 사진의 누끼를 그대로 얹고 AI는 배경/소품 장면만 만든다.
 const cutoutCache = new Map<string, Promise<Buffer>>();
 function cachedCutout(img: { buffer: Buffer; mimeType: string }, ready: boolean): Promise<Buffer> {
-  const key = createHash('sha1').update(img.buffer).digest('hex') + (ready ? ':r' : '');
+  // aiMask: 실사 합성용 누끼에서만 켠다 (흰 상품 의심 시에만 Gemini 1회, 같은 사진은 이 캐시를 공유해 최대 1회). 캐시 키에도 구분해 넣는다.
+  const key = createHash('sha1').update(img.buffer).digest('hex') + (ready ? ':r' : '') + ':m';
   let p = cutoutCache.get(key);
   if (!p) {
-    p = cutoutProductPhoto(img, { ready });
+    p = cutoutProductPhoto(img, { ready, aiMask: true });
     p.catch(() => cutoutCache.delete(key)); // 실패는 캐시하지 않는다
     cutoutCache.set(key, p);
     if (cutoutCache.size > 12) cutoutCache.delete(cutoutCache.keys().next().value as string);
