@@ -56,6 +56,7 @@ export const detectOverlayRegions: DetectRegions = async (buffer, mimeType) => {
 - 모든 언어의 문자·숫자 (중국어, 영어, 한글 포함) - 문구, 제목, 설명, 가격, 사이즈 표기
 - 문구에 딸린 아이콘·동그라미 배지·스티커·화살표·말풍선·테두리 도형
 - 로고, 워터마크, QR코드, 상품에 인쇄/부착된 알아볼 수 있는 글자 라벨
+- **배경에 흐리게 깔린 큰 글씨·반투명 워터마크 문구**(예: 사진 뒤에 옅게 비치는 중국어 제목). 흐리거나 옅어도 글자면 포함하세요.
 
 규칙:
 - 각 항목(한 줄의 글자, 또는 아이콘+그 아래 글자 묶음)마다 그것을 **빠짐없이 덮는** 사각형을 알려주세요. 여백을 조금 넉넉하게 잡으세요.
@@ -128,8 +129,8 @@ export const detectOverlayRegionsTiled: DetectRegions = async (buffer, mimeType,
   return [...full, ...parts.flat()].slice(0, 40);
 };
 
-// 지울 영역을 주변 조각으로 못 덮을 때 흐림으로 채우는 한계 (이미지 면적 대비)
-const BLUR_MAX_AREA = 0.08;
+// 한 영역을 채워 지우는 한계 (이미지 면적 대비). 넘으면 건드리지 않는다
+const BLUR_MAX_AREA = 0.18;
 // 글자/그래픽이 이미지의 이만큼 이상을 차지하면 "사진"이 아니라 글자 위주 이미지(정보 이미지)로 본다.
 // 이런 이미지를 지우면 빈 종이에 줄만 남아서(실측) 상품 사진으로 쓸 수 없다.
 export const TEXT_HEAVY_COVERAGE = 0.3;
@@ -173,9 +174,81 @@ export function mergeRects(rects: PxRect[], gap = 6): PxRect[] {
   return list;
 }
 
-// 영역(px)을 이미지의 다른 부분 조각으로 덮는다. 지울 영역들과 겹치지 않는 가장 가까운
-// 같은 크기 조각(위/아래/좌/우, 간격을 두고)을 골라 가장자리를 부드럽게 섞어서 붙인다.
-// 알맞은 조각이 없으면(영역이 이미지의 큰 부분을 차지) 강하게 흐린 색으로 채운다.
+// 영역 t(px) 안쪽을 주변 픽셀 색을 이어서 채운 조각(PNG)을 만든다. 영역 둘레의 바깥 한 줄을 경계값으로
+// 라플라스 방정식을 풀어(반복 평균) 부드럽게 이어지는 색을 얻는다. 작게 줄여서 풀고 다시 키운다.
+export async function diffusionPatch(
+  image: Buffer,
+  W: number,
+  H: number,
+  t: { x: number; y: number; w: number; h: number }
+): Promise<Buffer> {
+  const m = Math.max(6, Math.round(Math.min(t.w, t.h) * 0.25));
+  const cx = Math.max(0, t.x - m);
+  const cy = Math.max(0, t.y - m);
+  const cx2 = Math.min(W, t.x + t.w + m);
+  const cy2 = Math.min(H, t.y + t.h + m);
+  const cw = cx2 - cx;
+  const ch = cy2 - cy;
+  const scale = Math.min(1, 80 / Math.max(cw, ch));
+  const sw = Math.max(3, Math.round(cw * scale));
+  const sh = Math.max(3, Math.round(ch * scale));
+  const { data } = await sharp(image)
+    .extract({ left: cx, top: cy, width: cw, height: ch })
+    .removeAlpha()
+    .resize(sw, sh, { fit: 'fill' })
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+
+  const unknown = new Uint8Array(sw * sh);
+  let known = 0;
+  let sum = [0, 0, 0];
+  for (let y = 0; y < sh; y++) {
+    for (let x = 0; x < sw; x++) {
+      const px = cx + ((x + 0.5) / sw) * cw;
+      const py = cy + ((y + 0.5) / sh) * ch;
+      const inside = px >= t.x && px < t.x + t.w && py >= t.y && py < t.y + t.h;
+      const i = y * sw + x;
+      if (inside) unknown[i] = 1;
+      else {
+        known++;
+        for (let c = 0; c < 3; c++) sum[c] += data[i * 3 + c];
+      }
+    }
+  }
+  if (known === 0) throw new Error('채울 기준 색이 없어요');
+  const f = new Float32Array(sw * sh * 3);
+  for (let i = 0; i < sw * sh; i++) {
+    for (let c = 0; c < 3; c++) f[i * 3 + c] = unknown[i] ? sum[c] / known : data[i * 3 + c];
+  }
+  for (let iter = 0; iter < 700; iter++) {
+    for (let y = 0; y < sh; y++) {
+      for (let x = 0; x < sw; x++) {
+        const i = y * sw + x;
+        if (!unknown[i]) continue;
+        const xl = x > 0 ? i - 1 : i;
+        const xr = x < sw - 1 ? i + 1 : i;
+        const yu = y > 0 ? i - sw : i;
+        const yd = y < sh - 1 ? i + sw : i;
+        for (let c = 0; c < 3; c++) {
+          f[i * 3 + c] = (f[xl * 3 + c] + f[xr * 3 + c] + f[yu * 3 + c] + f[yd * 3 + c]) / 4;
+        }
+      }
+    }
+  }
+  const out = Buffer.alloc(sw * sh * 3);
+  for (let i = 0; i < out.length; i++) out[i] = Math.max(0, Math.min(255, Math.round(f[i])));
+  const big = await sharp(out, { raw: { width: sw, height: sh, channels: 3 } })
+    .resize(cw, ch, { fit: 'fill', kernel: 'cubic' })
+    .png()
+    .toBuffer();
+  return sharp(big)
+    .extract({ left: t.x - cx, top: t.y - cy, width: t.w, height: t.h })
+    .png()
+    .toBuffer();
+}
+
+// 영역(px)을 주변 색을 이어서 부드럽게 채워 지운다(diffusionPatch). 가장자리는 부드럽게 섞는다.
+// 영역이 이미지의 큰 부분을 차지하면 건드리지 않는다.
 export async function inpaintRects(buffer: Buffer, rects: PxRect[]): Promise<Buffer> {
   const meta = await sharp(buffer).metadata();
   const W = meta.width || 0;
@@ -199,33 +272,17 @@ export async function inpaintRects(buffer: Buffer, rects: PxRect[]): Promise<Buf
 
   let current = await sharp(buffer).removeAlpha().png().toBuffer();
   for (const t of targets) {
-    const gap = Math.round(Math.min(t.w, t.h) * 0.15);
-    const candidates: PxRect[] = [
-      { x: t.x, y: t.y - t.h - gap, w: t.w, h: t.h }, // 위
-      { x: t.x, y: t.y + t.h + gap, w: t.w, h: t.h }, // 아래
-      { x: t.x - t.w - gap, y: t.y, w: t.w, h: t.h }, // 왼쪽
-      { x: t.x + t.w + gap, y: t.y, w: t.w, h: t.h }, // 오른쪽
-    ].filter((c) => c.x >= 0 && c.y >= 0 && c.x + c.w <= W && c.y + c.h <= H);
-    // 다른 지울 영역과 겹치는 정도가 가장 적은 후보 (0이면 완벽)
-    const scored = candidates
-      .map((c) => ({ c, bad: targets.reduce((s, o) => s + (o === t ? 0 : overlapArea(c, o)), 0) }))
-      .sort((a, b) => a.bad - b.bad);
-
-    let patch: Buffer;
-    if (scored.length > 0 && scored[0].bad < t.w * t.h * 0.2) {
-      const c = scored[0].c;
-      patch = await sharp(current).extract({ left: c.x, top: c.y, width: c.w, height: c.h }).png().toBuffer();
-    } else if (t.w * t.h > W * H * BLUR_MAX_AREA) {
-      // 큰 영역을 흐림으로 채우면 상품 위에 흐린 덩어리가 생겨 사진이 망가진다 (실측).
-      // 글자가 조금 남는 게 낫다 - 이후 생성 단계와 결과 검사에서 한 번 더 지운다.
+    // 이웃 조각을 복사해 덮으면 같은 손·병·선반이 두 번 나와 모자이크처럼 보인다(실측).
+    // 그래서 주변 색을 안쪽으로 부드럽게 이어 채운다(새로운 물체가 생기지 않는다).
+    if (t.w * t.h > W * H * BLUR_MAX_AREA) {
+      // 큰 영역을 채우면 상품 위에 흐린 덩어리가 생긴다. 글자가 조금 남는 게 낫다.
       continue;
-    } else {
-      // 조각을 못 구하면 영역 주변을 크게 흐려서 채운다 (글자는 없어지고 질감은 뭉개짐)
-      patch = await sharp(current)
-        .extract({ left: t.x, top: t.y, width: t.w, height: t.h })
-        .blur(Math.max(8, Math.min(t.w, t.h) / 3))
-        .png()
-        .toBuffer();
+    }
+    let patch: Buffer;
+    try {
+      patch = await diffusionPatch(current, W, H, t);
+    } catch {
+      continue; // 못 채우면 그 영역은 손대지 않는다
     }
 
     // 가장자리를 부드럽게 섞는 마스크 (SVG의 가우시안 블러)

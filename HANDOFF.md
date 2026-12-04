@@ -6,6 +6,12 @@
 
 이 PC = Windows `KW`(Tailscale 100.85.93.4, 사용자 계정 `user`, 프로젝트 `C:\Users\user\Desktop\py\hion`). 아래 "원격 접속" 절들에 나오는 `DESKTOP-2NH6PEF`(100.103.130.85, jarvis)는 **다른 윈도우 PC**다. 운영 서버는 **맥북**(`gim-ug-ui-MacBookPro`, 계정 `wook`, `https://hion.cc`)이고 `git push`(main) = 운영 배포다. (이 세션 초반에 내가 "운영은 Vercel"이라고 잘못 적었던 것을 사용자가 정정했고 문서도 고쳤다.)
 
+### ▶ 상세페이지/색상변환 글자 지우기: 이웃 조각 복사 → 주변색 확산 채우기 (2026-12-05)
+- 증상: 상세페이지 이미지에 같은 손·화장품 병·선반이 두 번 나오는 모자이크/겹침 + 중국어가 남음. 원인: `lib/overlayCleanup.ts`의 `inpaintRects`가 글자 영역을 같은 사진의 이웃 조각(위/아래/좌/우)으로 덮어서 복제물이 생김, 큰 영역(8% 초과)은 아예 건너뛰어 글자가 남음, 검출 프롬프트가 배경에 옅게 깔린 큰 워터마크 글씨를 안 짚음.
+- 수정: 새 `diffusionPatch`(경계값 라플라스 반복 채우기, 80px로 줄여 700회 반복 후 확대)로 주변 색을 이어 채움(새 물체가 안 생김). 건너뛰는 한계 `BLUR_MAX_AREA` 0.08→0.18. 검출 프롬프트에 "배경에 흐리게 깔린 큰 글씨·반투명 워터마크" 추가. 호출처(detail-pages 업로드 정리/생성 결과/색상변환)는 그대로.
+- 확인함: tsc 통과, 합성 사진(그라데이션+글자)에서 글자가 사라지고 복사 조각 없이 이어짐(눈으로 확인). **못 확인**: 실제 Gemini 검출이 흐린 중국어 워터마크를 짚는지, 실제 사진에서 채운 자리가 얼룩처럼 보이는 정도(질감 있는 나무결 위는 매끈한 얼룩), 손·상품 위 글자는 번질 수 있음.
+- 알려진 한계: 채운 자리가 약간 뭉개져 보임(질감 없음). 글자 영역이 이미지의 18%를 넘으면 그대로 둠. 썸네일 추가 이미지는 `removeOverlays`를 계속 쓰지 않음.
+
 ### ▶ 대표(메인) 4번째 종류 "사용 장면" 추가 (2026-12-04, 커밋 여부·배포 여부는 git log / origin/main 확인)
 - 배경: 사용자가 "수납함 여러 개를 욕실 선반에 놓고 화장품을 담아둔" 식의 사진을 원함(연출샷은 상품 원본을 오려 붙이는 방식이라 불가능). → AI가 첨부 상품 사진을 참고해 상품+소품 장면 전체를 그림. 단독 선택만(누끼+사용 장면 조합 없음). 광고 대표 이미지로는 반려 위험(빨간 경고), AI가 상품을 다시 그려 원본과 달라질 수 있음(경고).
 - 구현: `lib/mainMode.ts`(MainMode 'use', `style_spec.mainUse=true`, `mainRowKind`/`isUseMainSpec`/`wantsUseMain`/`readUseMainSpec`; `isSceneMainSpec`은 그대로 — use 행이 누끼·연출샷으로 오분류되지 않게 교체·삭제·retry·edit 모두 `mainRowKind` 기준), `lib/outputVerifier.ts`(`verifyProductMatch`/`judgeMatch`에 `sceneUse` 옵션: 상품 개수·소품·배경 차이는 무시하고 종류·모양·색·부품만 비교, 소품/배경 글자·로고 `hasText`면 불합격. sceneUse 없으면 기존과 바이트 동일 → detail-pages 영향 없음), `lib/styledThumbnail.ts`(`generateUseSceneMainImage`: 외형 명세 1회 → 생성 → 검증 → 틀리면 틀린 점 알려 1회 재생성 → 그래도 다르면 `generateStagedMainImage`로 원본 사진을 상품 중심 정사각 크롭), `actions.ts`(`runUseMainGeneration`/`insertAndGenerateUseMain`, 배치·retry·edit·keepMainSubjectOnly 분기), `ThumbnailStudio.tsx`(라디오·경고·태그).
