@@ -535,11 +535,19 @@ export async function fitToCanvas(buffer: Buffer, w: number, h: number): Promise
   if (Math.abs(ar / (w / h) - 1) <= 0.12) {
     return sharp(buffer).resize({ width: w, height: h, fit: 'cover', position: 'centre' }).jpeg({ quality: 95 }).toBuffer();
   }
-  const bg = await sharp(buffer).resize({ width: w, height: h, fit: 'cover' }).blur(28).modulate({ brightness: 0.92 }).toBuffer();
   const fg = await sharp(buffer).resize({ width: w, height: h, fit: 'inside' }).toBuffer();
   const fm = await sharp(fg).metadata();
   const fw = fm.width || w;
   const fh = fm.height || h;
+  // 빈 곳은 사진의 가장자리 색을 바깥으로 이어서 크게 흐린 색 번짐으로 채운다.
+  // (예전엔 같은 사진을 키워서 흐리게 깔았는데, 흐림이 약해 선반·병이 알아볼 수 있게 남아 모자이크처럼 겹쳐 보였다)
+  const padX = Math.max(0, w - fw);
+  const padY = Math.max(0, h - fh);
+  const bg = await sharp(fg)
+    .extend({ left: Math.floor(padX / 2), right: Math.ceil(padX / 2), top: Math.floor(padY / 2), bottom: Math.ceil(padY / 2), extendWith: 'copy' })
+    .resize({ width: w, height: h, fit: 'fill' })
+    .blur(48)
+    .toBuffer();
   // 사진 가장자리를 부드럽게 풀어서 흐린 배경과 이어지는 경계선이 안 보이게 한다
   const mask = createCanvas(fw, fh);
   const mx = mask.getContext('2d');
