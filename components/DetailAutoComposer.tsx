@@ -206,14 +206,20 @@ export default function DetailAutoComposer({ project, sectionCount }: { project:
       let results: Awaited<ReturnType<typeof uploadDetailSources>> = [];
       try {
         // 서버가 응답 없이 멈춰도 화면이 끝없이 "분석 중..."에 머물지 않게 2분 10초가 넘으면 이 묶음은 실패로 처리하고 다음으로 간다
-        let guard: ReturnType<typeof setTimeout> | undefined;
+        // setTimeout 하나로 재면 PC가 절전 모드였거나 탭이 백그라운드일 때 타이머가 멈춰서 화면의 경과 시간(시계 기준)은
+        // 수십 분인데 가드는 안 터지는 일이 생긴다. 그래서 1초마다 시계 기준으로 확인한다.
+        let guard: ReturnType<typeof setInterval> | undefined;
         const timedOut = new Promise<never>((_, reject) => {
-          guard = setTimeout(() => reject(new Error('서버 응답이 너무 오래 걸려요. 이 사진들은 건너뛰었어요. 다시 시도해주세요.')), 130_000);
+          guard = setInterval(() => {
+            if (Date.now() - groupStartedAt > 130_000) {
+              reject(new Error('서버 응답이 너무 오래 걸려요. 이 사진들은 건너뛰었어요. 다시 시도해주세요.'));
+            }
+          }, 1000);
         });
         try {
           results = await Promise.race([uploadDetailSources(project.id, fd), timedOut]);
         } finally {
-          if (guard) clearTimeout(guard);
+          if (guard) clearInterval(guard);
         }
       } catch (e: any) {
         results = group.map(() => ({ error: e?.message || '업로드 요청이 실패했어요.' }));
