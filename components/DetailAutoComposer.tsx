@@ -73,6 +73,42 @@ const TEMPLATE_LABEL: Record<string, string> = {
 
 const CHUNK = 3;
 
+const NO_SERVER_RESULT = '서버가 올바른 응답을 주지 않았어요 (배포 중이거나 서버 오류일 수 있어요). 잠시 뒤 새로고침 후 다시 시도해주세요.';
+
+// 사진 묶음 업로드 + 분석. 일반 API로 보내서 서버가 실패하면 HTTP 상태와 사유를 그대로 알 수 있게 한다.
+// 서버가 바로 실패한 경우(배포 직후 등)만 3초 뒤 한 번 더 시도한다.
+async function uploadPhotoGroup(projectId: string, fd: FormData): Promise<Awaited<ReturnType<typeof uploadDetailSources>>> {
+  fd.set('projectId', projectId);
+  let lastErr = '';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const t0 = Date.now();
+    let retryable = true;
+    try {
+      const res = await fetch('/api/detail-sources', { method: 'POST', body: fd });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data)) return data;
+        lastErr = NO_SERVER_RESULT;
+      } else {
+        let msg = '';
+        try {
+          const j = await res.json();
+          msg = typeof j?.error === 'string' ? j.error : '';
+        } catch {
+          // 오류 페이지(JSON 아님)
+        }
+        lastErr = `${msg || '서버가 사진 업로드를 받지 못했어요'} (HTTP ${res.status})`;
+        if (res.status === 400 || res.status === 401) retryable = false;
+      }
+    } catch (e: any) {
+      lastErr = `서버에 연결하지 못했어요: ${e?.message || e}`;
+    }
+    if (!retryable || attempt === 1 || Date.now() - t0 > 15_000) break;
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+  throw new Error(lastErr || NO_SERVER_RESULT);
+}
+
 function chunks<T>(arr: T[], n: number): T[][] {
   const out: T[][] = [];
   for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n));
@@ -236,13 +272,14 @@ export default function DetailAutoComposer({ project, sectionCount }: { project:
           }, 1000);
         });
         try {
-          results = await Promise.race([uploadDetailSources(project.id, fd), timedOut]);
+          results = await Promise.race([uploadPhotoGroup(project.id, fd), timedOut]);
         } finally {
           if (guard) clearInterval(guard);
         }
       } catch (e: any) {
         results = group.map(() => ({ error: e?.message || '업로드 요청이 실패했어요.' }));
       }
+      if (!Array.isArray(results)) results = group.map(() => ({ error: NO_SERVER_RESULT }));
       pushLog(results.every((r) => r && !('error' in r)) ? '서버 응답 도착' : `서버 응답/오류: ${(results.find((r) => r && 'error' in r) as any)?.error ?? '일부 실패'}`);
       group.forEach((it, k) => {
         const r = results[k];
@@ -285,6 +322,8 @@ export default function DetailAutoComposer({ project, sectionCount }: { project:
           } catch (e: any) {
             results = group.map(() => ({ error: e?.message || '변환 요청이 실패했어요.' }));
           }
+          // 서버가 오류 페이지를 돌려주면 Next가 오류 없이 결과만 비워서 넘긴다 - 그대로 두면 아래에서 죽는다
+          if (!Array.isArray(results)) results = group.map(() => ({ error: NO_SERVER_RESULT }));
           group.forEach((j, k) => {
             const r = results[k];
             const src = base[j.sourceIndex];
@@ -381,6 +420,7 @@ export default function DetailAutoComposer({ project, sectionCount }: { project:
       } catch (e: any) {
         results = group.map(() => ({ error: e?.message || '생성 요청이 실패했어요.' }));
       }
+      if (!Array.isArray(results)) results = group.map(() => ({ error: NO_SERVER_RESULT }));
       group.forEach((g, k) => {
         const r = results[k];
         if (r && 'success' in r) {
