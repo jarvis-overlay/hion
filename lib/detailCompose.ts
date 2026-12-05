@@ -190,10 +190,13 @@ export async function learnDetailFlow(category: string): Promise<DetailFlowBrief
   });
   await Promise.race([Promise.all(tasks), new Promise<void>((r) => setTimeout(r, 80_000))]);
 
+  let firstDownloadError = '';
   const dl = async (url: string) => {
     try {
       return await fetchImageFromUrl(url);
-    } catch {
+    } catch (e: any) {
+      if (!firstDownloadError) firstDownloadError = e?.message || String(e);
+      console.error('[detailCompose] 이미지 내려받기 실패:', url, e?.message || e);
       return null;
     }
   };
@@ -209,6 +212,12 @@ export async function learnDetailFlow(category: string): Promise<DetailFlowBrief
     )
   ).filter((d) => d.imgs.length > 0);
   const detailCount = details.reduce((s, d) => s + d.imgs.length, 0);
+  // 이미지를 한 장도 못 봤으면 "추정"만 하게 되고, 그 결과가 14일 동안 저장돼 계속 쓰인다. 학습 실패로 알린다.
+  if (mains.length === 0 && detailCount === 0) {
+    throw new Error(
+      `쿠팡 인기상품은 찾았지만 사진을 내려받지 못해서 흐름을 학습하지 못했어요.${firstDownloadError ? ` (${firstDownloadError})` : ''} 잠시 뒤 다시 눌러보세요.`
+    );
+  }
 
   const detailNote = details.length
     ? `이어서 상위 상품 ${details.length}개의 "상세 설명 이미지"가 상품별로, 페이지에 나오는 **위에서 아래 순서 그대로** 첨부돼 있습니다:\n${details

@@ -938,7 +938,10 @@ async function getOrLearnDetailFlow(
       .select('brief, learned_at')
       .eq('category', key)
       .maybeSingle();
-    if (!error && data?.brief?.flow && Date.now() - new Date(data.learned_at).getTime() < DETAIL_FLOW_TTL_MS) {
+    // 사진을 하나도 못 보고 추정만 한 예전 결과(이미지 0장)는 재사용하지 않는다
+    const a = data?.brief?.analysis;
+    const sawImages = !a || (a.mainImages ?? 0) + (a.detailImages ?? 0) > 0;
+    if (!error && data?.brief?.flow && sawImages && Date.now() - new Date(data.learned_at).getTime() < DETAIL_FLOW_TTL_MS) {
       return { flow: data.brief as DetailFlowBrief, fromCache: true, saveWarning: null };
     }
   }

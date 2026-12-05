@@ -186,7 +186,8 @@ export function parseCoupangSearchMarkdown(md: string, limit = 8): CoupangBestse
       price,
       reviewCount,
       url: `https://www.coupang.com${m[4]}`,
-      imageUrl: m[2].trim() || null,
+      // 쿠팡 이미지는 "//thumbnail..."처럼 https:가 빠진 주소로 올 때가 많다 (그대로는 내려받을 수 없다)
+      imageUrl: m[2].trim() ? (m[2].trim().startsWith('//') ? `https:${m[2].trim()}` : m[2].trim()) : null,
     });
   }
   if (results.length > 0) return results;

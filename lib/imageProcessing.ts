@@ -57,6 +57,7 @@ export function geminiErrorMessage(raw: unknown, status: number, fallback: strin
 // 위해 content-type을 확인한다.
 export async function fetchImageFromUrl(url: string): Promise<{ buffer: Buffer; mimeType: string }> {
   let res: Response;
+  if (url.startsWith('//')) url = `https:${url}`; // 쿠팡 등은 https:를 뺀 주소로 주는 일이 많다
   try {
     res = await fetch(url);
   } catch (e: any) {
