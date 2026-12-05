@@ -67,17 +67,26 @@ export const detectOverlayRegions: DetectRegions = async (buffer, mimeType) => {
 JSON 배열로만 응답하세요:
 [{"box_2d":[0,0,0,0]}]`;
 
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${VISION_MODEL}:generateContent?key=${apiKey}`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType, data: buffer.toString('base64') } }] }],
-      }),
-    }
-  );
-  const json = await res.json();
+  // 응답 없이 멈추면 글자 지우기 전체(최대 3회 반복)가 끝없이 길어지므로 시간 제한을 둔다 (실패하면 원본을 그대로 쓴다)
+  let res: Response;
+  let json: any;
+  try {
+    res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${VISION_MODEL}:generateContent?key=${apiKey}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType, data: buffer.toString('base64') } }] }],
+        }),
+        signal: AbortSignal.timeout(45_000),
+      }
+    );
+    json = await res.json();
+  } catch (e: any) {
+    if (e?.name === 'TimeoutError' || e?.name === 'AbortError') throw new Error('글자 검출 응답이 너무 오래 걸렸어요');
+    throw e;
+  }
   if (!res.ok) throw new Error(json?.error?.message || `Gemini API 오류 (HTTP ${res.status})`);
   const text: string = (json.candidates?.[0]?.content?.parts || []).map((p: any) => p.text || '').join('');
   const cleaned = text.replace(/```json\s*|```\s*/g, '').trim();

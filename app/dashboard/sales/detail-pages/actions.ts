@@ -831,6 +831,8 @@ export type UploadedSource =
       overlaysRemoved: number; // 지운 글자/아이콘 영역 수
     };
 
+const UPLOAD_ANALYZE_BUDGET_MS = 150_000;
+
 async function uploadAndAnalyze(
   supabase: ReturnType<typeof createClient>,
   projectId: string,
@@ -851,10 +853,21 @@ async function uploadAndAnalyze(
   // 글자를 지운 사진을 쓴다 - AI에게 "글자를 지워라"라고 말로만 시키면 사진의 일부로 보고
   // 그대로 다시 그려 넣는 일이 잦아서, 생성에 넣기 전에 코드로 먼저 지워둔다.
   // 분석이나 지우기가 실패해도 사진 자체는 올라간 것으로 처리한다 (색상 라벨을 붙였다면 그걸 믿고 쓸 수 있음).
-  const [analysisRes, cleanRes] = await Promise.allSettled([
-    analyzeSourceImage({ buffer, mimeType }),
-    removeOverlays(buffer, mimeType),
-  ]);
+  // 전체 시간 예산(150초): 외부 AI가 느려도 이 요청이 끝없이 이어져 화면이 "분석 중..."에서 멈추지 않게 한다.
+  // 시간이 넘으면 분석·글자 지우기를 포기하고 올라간 원본 사진을 그대로 쓴다.
+  type CleanRes = Awaited<ReturnType<typeof removeOverlays>>;
+  const work = Promise.allSettled([analyzeSourceImage({ buffer, mimeType }), removeOverlays(buffer, mimeType)]);
+  let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+  const budget = new Promise<'timeout'>((resolve) => {
+    budgetTimer = setTimeout(() => resolve('timeout'), UPLOAD_ANALYZE_BUDGET_MS);
+  });
+  const raced = await Promise.race([work, budget]);
+  if (budgetTimer) clearTimeout(budgetTimer);
+  const timeoutReason = new Error('분석 시간이 너무 오래 걸려서 건너뛰었어요. 사진은 올라갔어요.');
+  const analysisRes: PromiseSettledResult<SourceAnalysis> =
+    raced === 'timeout' ? { status: 'rejected', reason: timeoutReason } : raced[0];
+  const cleanRes: PromiseSettledResult<CleanRes> =
+    raced === 'timeout' ? { status: 'rejected', reason: timeoutReason } : raced[1];
   let analysis: SourceAnalysis | null = null;
   let analysisError: string | null = null;
   if (analysisRes.status === 'fulfilled') analysis = analysisRes.value;

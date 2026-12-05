@@ -195,7 +195,16 @@ export default function DetailAutoComposer({ project, sectionCount }: { project:
       group.forEach((it) => fd.append('images', it.file));
       let results: Awaited<ReturnType<typeof uploadDetailSources>> = [];
       try {
-        results = await uploadDetailSources(project.id, fd);
+        // 서버가 응답 없이 멈춰도 화면이 끝없이 "분석 중..."에 머물지 않게 4분이 넘으면 이 묶음은 실패로 처리하고 다음으로 간다
+        let guard: ReturnType<typeof setTimeout> | undefined;
+        const timedOut = new Promise<never>((_, reject) => {
+          guard = setTimeout(() => reject(new Error('서버 응답이 너무 오래 걸려요. 이 사진들은 건너뛰었어요. 다시 시도해주세요.')), 240_000);
+        });
+        try {
+          results = await Promise.race([uploadDetailSources(project.id, fd), timedOut]);
+        } finally {
+          if (guard) clearTimeout(guard);
+        }
       } catch (e: any) {
         results = group.map(() => ({ error: e?.message || '업로드 요청이 실패했어요.' }));
       }

@@ -29,15 +29,24 @@ function parseJsonObject(text: string): any {
 
 async function geminiVision(parts: Record<string, unknown>[]): Promise<string> {
   const apiKey = requireEnv('GEMINI_API_KEY');
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${VISION_MODEL}:generateContent?key=${apiKey}`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ contents: [{ parts }] }),
-    }
-  );
-  const json = await res.json();
+  // 응답 없이 멈춘 요청이 화면의 "분석 중..."을 끝없이 붙잡지 않게 시간 제한을 둔다
+  let res: Response;
+  let json: any;
+  try {
+    res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${VISION_MODEL}:generateContent?key=${apiKey}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contents: [{ parts }] }),
+        signal: AbortSignal.timeout(90_000),
+      }
+    );
+    json = await res.json();
+  } catch (e: any) {
+    if (e?.name === 'TimeoutError' || e?.name === 'AbortError') throw new Error('AI 응답이 너무 오래 걸려서 건너뛰었어요. 잠시 후 다시 시도해주세요.');
+    throw e;
+  }
   if (!res.ok) throw new Error(json?.error?.message || `Gemini API 오류 (HTTP ${res.status})`);
   return (json.candidates?.[0]?.content?.parts || []).map((p: any) => p.text || '').join('');
 }

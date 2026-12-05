@@ -6,6 +6,12 @@
 
 이 PC = Windows `KW`(Tailscale 100.85.93.4, 사용자 계정 `user`, 프로젝트 `C:\Users\user\Desktop\py\hion`). 아래 "원격 접속" 절들에 나오는 `DESKTOP-2NH6PEF`(100.103.130.85, jarvis)는 **다른 윈도우 PC**다. 운영 서버는 **맥북**(`gim-ug-ui-MacBookPro`, 계정 `wook`, `https://hion.cc`)이고 `git push`(main) = 운영 배포다. (이 세션 초반에 내가 "운영은 Vercel"이라고 잘못 적었던 것을 사용자가 정정했고 문서도 고쳤다.)
 
+### ▶ 상세페이지 "분석 중..."에서 20분 넘게 멈춤 → 시간 제한 추가 (2026-12-05, 커밋 여부·배포 여부는 git log / origin/main 확인)
+- 증상: 상세페이지 한 번에 만들기에서 사진 올린 뒤 처음 3장이 "분석 중..."에서 20분 넘게 안 넘어감. **원인은 서버 로그를 못 봐서 확정 못 함.** 코드상 의심: 업로드 시 `analyzeSourceImage`(lib/detailCompose.ts `geminiVision`)와 글자 지우기 `detectOverlayRegions`(lib/overlayCleanup.ts, 최대 3회 반복×전체+위/아래 구간 3호출)의 Gemini fetch에 시간 제한이 전혀 없었고, 서버 액션 전체에도 예산이 없었음 → Gemini가 느리거나 응답이 멈추면 요청이 수 분~수십 분 이어질 수 있음. 서버 재시작(배포 중) 시점에 걸렸을 가능성도 배제 못 함.
+- 수정(방어): ①`geminiVision` 90초, `detectOverlayRegions` 45초 `AbortSignal.timeout`(타임아웃은 한국어 오류로 → 분석 실패/원본 그대로 사용으로 이어짐) ②`uploadAndAnalyze`에 전체 예산 150초(`UPLOAD_ANALYZE_BUDGET_MS`): 넘으면 분석·글자 지우기를 포기하고 올라간 원본 사진을 그대로 씀 ③`DetailAutoComposer`가 업로드 묶음(3장)마다 240초 가드: 넘으면 그 묶음을 오류로 표시하고 다음으로 진행(화면이 영원히 안 멈춤).
+- 확인함: tsc 통과. **못 확인**: 실제로 무엇이 멈췄는지, 맥북 서버 상태. 다시 멈추면 맥북에서 `pm2 logs`/`tail -50 ~/.pm2/logs/*error*`로 확인.
+- 범위 밖: 같은 파일의 이미지 색상변환 fetch(detailCompose.ts `recolor`)와 다른 Gemini 호출(기획·생성)에는 아직 시간 제한이 없음.
+
 ### ▶ 사용 장면: 부품 환각 줄이기(1단계) + 말로 하는 부분 수정(2단계) (2026-12-05, 커밋 여부·배포 여부는 git log / origin/main 확인)
 - 계기: 칸막이 2개 흰 수납함을 사용 장면으로 만들었더니 칸막이가 3개로 그려짐(없는 부품 환각). 원인(코드 읽고 한 추정, 실제 확인 아님): ①검증기 사용 장면 프롬프트가 "상품 개수 차이 무시"라 3개를 개수 차이로 통과시켰을 가능성 ②외형 명세가 자유글이라 개수가 숫자로 안 고정됨 ③사용 장면 경로가 productNote(상품 특징 메모)를 안 씀. 사용자 요구: 이런 현상 최소화 + 수정을 "Claude에게 말하듯" 문장으로.
 - 사용자 결정: 1·2단계 한꺼번에, 후보 2장 병렬(`USE_CANDIDATES=2`, 비용 성공 경로 2배), 상품 자체를 바꾸는 수정 요청은 거절+안내.
