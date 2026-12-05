@@ -115,6 +115,10 @@ export default function DetailAutoComposer({ project, sectionCount }: { project:
   const [uploadProgress, setUploadProgress] = useState({ done: 0, total: 0 });
   // 사진 분석 중에 경과 시간을 1초마다 갱신해서 보여준다 (멈춘 건지 일하는 중인지 알 수 있게)
   const [nowTick, setNowTick] = useState(() => Date.now());
+  // 진행 기록: 어느 단계에서 멈췄는지 화면에서 바로 볼 수 있게 남긴다
+  const [progressLog, setProgressLog] = useState<string[]>([]);
+  const pushLog = (m: string) =>
+    setProgressLog((prev) => [...prev.slice(-9), `${new Date().toLocaleTimeString('ko-KR')} ${m}`]);
   useEffect(() => {
     if (stage !== 'upload') return;
     const id = setInterval(() => setNowTick(Date.now()), 1000);
@@ -177,7 +181,20 @@ export default function DetailAutoComposer({ project, sectionCount }: { project:
     );
   }
 
+  // 예상 못 한 오류로 중간에 끊겨도 화면이 "분석 중"에 영원히 남지 않게 감싼다
   async function run() {
+    try {
+      await runInner();
+    } catch (e: any) {
+      const msg = e?.message || String(e);
+      console.error('[상세 한 번에 만들기] 예상 못 한 오류', e);
+      pushLog(`예상 못 한 오류로 중단: ${msg}`);
+      setError(`중간에 멈췄어요: ${msg}. 새로고침 후 다시 시도해주세요.`);
+      setStage('idle');
+    }
+  }
+
+  async function runInner() {
     if (busy || sources.length === 0) return;
     savedForm.snapshot();
     if (sizeText.trim() && !parsedSize.table) {
@@ -194,6 +211,7 @@ export default function DetailAutoComposer({ project, sectionCount }: { project:
 
     // 1) 사진 올리기 + 분석 (3장씩)
     setStage('upload');
+    setProgressLog([]);
     const items = sources.slice();
     setUploadProgress({ done: 0, total: items.length });
     const uploaded: UploadedPhoto[] = [];
@@ -203,6 +221,7 @@ export default function DetailAutoComposer({ project, sectionCount }: { project:
       group.forEach((it) => patchSource(it.id, { status: 'uploading', error: undefined, startedAt: groupStartedAt, timings: undefined }));
       const fd = new FormData();
       group.forEach((it) => fd.append('images', it.file));
+      pushLog(`사진 ${group.length}장(${Math.round(group.reduce((n, it) => n + it.file.size, 0) / 1024)}KB)을 서버로 보냄`);
       let results: Awaited<ReturnType<typeof uploadDetailSources>> = [];
       try {
         // 서버가 응답 없이 멈춰도 화면이 끝없이 "분석 중..."에 머물지 않게 2분 10초가 넘으면 이 묶음은 실패로 처리하고 다음으로 간다
@@ -224,6 +243,7 @@ export default function DetailAutoComposer({ project, sectionCount }: { project:
       } catch (e: any) {
         results = group.map(() => ({ error: e?.message || '업로드 요청이 실패했어요.' }));
       }
+      pushLog(results.every((r) => r && !('error' in r)) ? '서버 응답 도착' : `서버 응답/오류: ${(results.find((r) => r && 'error' in r) as any)?.error ?? '일부 실패'}`);
       group.forEach((it, k) => {
         const r = results[k];
         if (!r || 'error' in r) {
@@ -718,6 +738,9 @@ export default function DetailAutoComposer({ project, sectionCount }: { project:
       {/* 진행 상황 */}
       {stage !== 'idle' && (
         <div className="bg-paper rounded-lg p-3 grid gap-1.5 max-w-3xl text-xs">
+          {progressLog.length > 0 && (
+            <pre className="text-[10px] text-inkSoft/80 whitespace-pre-wrap">{progressLog.join('\n')}</pre>
+          )}
           <p className={stage === 'upload' ? 'font-semibold text-accent' : 'text-inkSoft'}>
             1. 사진 올리고 분석 ({uploadProgress.done}/{uploadProgress.total})
             {stage !== 'upload' && ' ✓'}
