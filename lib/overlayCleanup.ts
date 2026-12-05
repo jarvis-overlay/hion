@@ -189,7 +189,8 @@ export async function diffusionPatch(
   image: Buffer,
   W: number,
   H: number,
-  t: { x: number; y: number; w: number; h: number }
+  t: { x: number; y: number; w: number; h: number },
+  isRaw = false // true면 image는 W×H RGB 원시 픽셀(디코딩 없이 바로 잘라 쓴다 - 큰 사진에서 영역마다 PNG를 풀면 매우 느리다)
 ): Promise<Buffer> {
   const m = Math.max(6, Math.round(Math.min(t.w, t.h) * 0.25));
   const cx = Math.max(0, t.x - m);
@@ -201,7 +202,7 @@ export async function diffusionPatch(
   const scale = Math.min(1, 80 / Math.max(cw, ch));
   const sw = Math.max(3, Math.round(cw * scale));
   const sh = Math.max(3, Math.round(ch * scale));
-  const { data } = await sharp(image)
+  const { data } = await sharp(image, isRaw ? { raw: { width: W, height: H, channels: 3 } } : undefined)
     .extract({ left: cx, top: cy, width: cw, height: ch })
     .removeAlpha()
     .resize(sw, sh, { fit: 'fill' })
@@ -279,7 +280,11 @@ export async function inpaintRects(buffer: Buffer, rects: PxRect[]): Promise<Buf
     pad
   ).filter((r) => r.w >= 4 && r.h >= 4);
 
-  let current = await sharp(buffer).removeAlpha().png().toBuffer();
+  // 작업 이미지는 원시 RGB 픽셀로 들고 간다. 영역마다 전체 사진을 PNG로 인코딩·디코딩하면
+  // 세로로 긴 상세 사진(1만 px 이상)+글자 영역 수십 개에서 한 번에 수십 초가 걸려 요청이 멈춘 것처럼 된다(실측 44초).
+  // 원시 픽셀은 무손실이라 결과는 PNG로 돌릴 때와 같다.
+  const rawOpt = { raw: { width: W, height: H, channels: 3 as const } };
+  let current = await sharp(buffer).removeAlpha().raw().toBuffer();
   for (const t of targets) {
     // 이웃 조각을 복사해 덮으면 같은 손·병·선반이 두 번 나와 모자이크처럼 보인다(실측).
     // 그래서 주변 색을 안쪽으로 부드럽게 이어 채운다(새로운 물체가 생기지 않는다).
@@ -289,7 +294,7 @@ export async function inpaintRects(buffer: Buffer, rects: PxRect[]): Promise<Buf
     }
     let patch: Buffer;
     try {
-      patch = await diffusionPatch(current, W, H, t);
+      patch = await diffusionPatch(current, W, H, t, true);
     } catch {
       continue; // 못 채우면 그 영역은 손대지 않는다
     }
@@ -304,9 +309,13 @@ export async function inpaintRects(buffer: Buffer, rects: PxRect[]): Promise<Buf
       .png()
       .toBuffer();
     const alphaPatch = await sharp(patch).ensureAlpha().composite([{ input: mask, blend: 'dest-in' }]).png().toBuffer();
-    current = await sharp(current).composite([{ input: alphaPatch, left: t.x, top: t.y }]).png().toBuffer();
+    current = await sharp(current, rawOpt)
+      .composite([{ input: alphaPatch, left: t.x, top: t.y }])
+      .removeAlpha()
+      .raw()
+      .toBuffer();
   }
-  return sharp(current).jpeg({ quality: 92 }).toBuffer();
+  return sharp(current, rawOpt).jpeg({ quality: 92 }).toBuffer();
 }
 
 // 글자/아이콘을 찾아서 지운다. 결과를 다시 검사해서 남은 게 있으면 한 번 더(최대 3번)
