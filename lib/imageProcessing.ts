@@ -27,6 +27,7 @@ import { packageGrid } from './thumbnailPackage';
 import { composeTemplate } from './packageCompose';
 import { refineCutoutWithAiMask } from './aiMask';
 import { resolveTemplate, BADGE_STRIP, type TemplateChoice } from './packageTemplates';
+import { normalizePartsSpec, type PartsSpec } from './mainMode';
 
 function requireEnv(name: string): string {
   const v = process.env[name];
@@ -470,6 +471,62 @@ export async function describeProductAppearance(productImage: {
     return text || null;
   } catch (e) {
     console.error('[imageProcessing] 상품 외형 명세 실패:', e);
+    return null;
+  }
+}
+
+// 사용 장면용 "부품 명세": 상품 한 대 기준 부품 이름·개수를 JSON으로 구조화해서 읽는다 (자유글 명세는 개수가 흐려져
+// 칸막이 2개짜리가 3개로 그려지는 일이 있었다). 사용자 메모(note)가 사진과 다르면 메모를 우선한다(source:'user').
+// 호출·JSON 해석이 실패하면 null - 호출 쪽이 describeProductAppearance 글 명세로 대신하거나 명세 없이 진행한다 (전체를 깨지 않는다).
+export async function describeProductParts(
+  productImage: { buffer: Buffer; mimeType: string },
+  note?: string | null
+): Promise<PartsSpec | null> {
+  try {
+    const apiKey = requireEnv('GEMINI_API_KEY');
+    const memo = (note || '').trim().slice(0, 400);
+    const prompt = `이 사진 속 판매 상품 "한 대"를 기준으로 부품 구성을 정확히 읽어주세요. 사진 속 글자·로고·배경·소품은 무시하세요.${
+      memo
+        ? `\n판매자가 적은 상품 특징 메모: "${memo}"\n메모가 사진과 다르면 메모를 우선하고 그 부품의 source를 "user"로 적으세요.`
+        : ''
+    }
+
+JSON 객체로만 답하세요:
+{"category":"상품 종류를 한국어로 짧게","summary":"외형 명세 한국어 글머리표(종류·형태·비율·재질/색·부품 위치, 10줄 이내)","parts":[{"name":"부품 이름(예: 칸막이, 손잡이, 뚜껑, 바퀴)","count":2,"certain":true,"position":"위치 한 줄","source":"photo"}],"absent":["이 상품에 없는 것이 분명한 부품 이름"]}
+
+규칙:
+- parts에는 개수가 의미 있는 부품만 넣으세요(칸막이·칸·서랍·손잡이·뚜껑·바퀴·고리·지퍼·주머니·발받침 등). 부품이 하나도 없으면 빈 배열.
+- count는 상품 한 대 기준 정수입니다.
+- 가려졌거나 일부만 보여서 개수를 확신할 수 없으면 certain을 false로 하고 보이는 만큼만 적으세요. 확실히 센 것만 true.
+- 없는 부품을 지어내지 마세요. 없는 것이 분명할 때만 absent에 넣으세요.`;
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${VISION_MODEL}:generateContent?key=${apiKey}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(60_000),
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                { inlineData: { mimeType: productImage.mimeType, data: productImage.buffer.toString('base64') } },
+                { text: prompt },
+              ],
+            },
+          ],
+        }),
+      }
+    );
+    const json = await res.json();
+    if (!res.ok) return null;
+    const text: string = (json.candidates?.[0]?.content?.parts || []).map((p: any) => p.text || '').join('');
+    const cleaned = text.replace(/```json\s*|```\s*/g, '').trim();
+    const s = cleaned.indexOf('{');
+    const e = cleaned.lastIndexOf('}');
+    if (s === -1 || e <= s) return null;
+    return normalizePartsSpec(JSON.parse(cleaned.slice(s, e + 1)));
+  } catch (e) {
+    console.error('[imageProcessing] 상품 부품 명세 실패:', e);
     return null;
   }
 }

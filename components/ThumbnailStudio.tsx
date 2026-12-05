@@ -302,6 +302,10 @@ function DraftForm({
   );
 }
 
+// 사용 장면 말로 수정: 서버(actions.ts USE_EDIT_MAX_CHARS)와 같은 글자 수 제한, 누르면 입력칸에 채우는 예시
+const USE_EDIT_MAX_CHARS = 300;
+const USE_EDIT_EXAMPLES = ['칸막이는 원래 2개야', '선반을 나무색으로', '손은 빼줘'];
+
 function ImageCard({
   img,
   size,
@@ -573,13 +577,35 @@ function ImageCard({
             value={editPrompt}
             onChange={(e) => setEditPrompt(e.target.value)}
             rows={2}
+            maxLength={isUseMain ? USE_EDIT_MAX_CHARS : undefined}
             placeholder={
-              !isSceneMain && !isUseMain && String(img.color_label || '').startsWith('패키지 ') && / 배지$/.test(String(img.color_label))
-                ? '수정할 내용을 입력하세요 (예: 수량 숫자 크게 / 배지를 왼쪽 위로 / x5로 표기 / 배지 없애줘)'
-                : '수정할 내용을 입력하세요 (예: 그림자를 더 연하게 해줘, 제품을 살짝 왼쪽으로 옮겨줘)'
+              isUseMain
+                ? '원본과 다른 부분을 말로 알려주세요 (예: 오른쪽 칸막이를 지워줘. 칸막이는 원래 2개야 / 선반을 나무색으로 / 손은 빼줘)'
+                : !isSceneMain && String(img.color_label || '').startsWith('패키지 ') && / 배지$/.test(String(img.color_label))
+                  ? '수정할 내용을 입력하세요 (예: 수량 숫자 크게 / 배지를 왼쪽 위로 / x5로 표기 / 배지 없애줘)'
+                  : '수정할 내용을 입력하세요 (예: 그림자를 더 연하게 해줘, 제품을 살짝 왼쪽으로 옮겨줘)'
             }
             className="border border-paperLine bg-white px-2 py-1.5 text-[11px] w-full"
           />
+          {isUseMain && (
+            <>
+              <div className="flex flex-wrap gap-1">
+                {USE_EDIT_EXAMPLES.map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => setEditPrompt(t)}
+                    className="text-[10px] border border-paperLine rounded px-1.5 py-0.5 text-inkSoft hover:bg-paper"
+                  >
+                    {t}
+                  </button>
+                ))}
+              </div>
+              <p className="text-[10px] text-inkSoft">
+                {editPrompt.length}/{USE_EDIT_MAX_CHARS}자 · 수정 1번에 약 1분 걸려요
+              </p>
+            </>
+          )}
           <button
             onClick={handleEdit}
             disabled={isEditPending || !editPrompt.trim()}
@@ -598,9 +624,20 @@ function ImageCard({
             </p>
           )}
           {isUseMain && (
-            <p className="text-[10px] text-warn">
-              요청을 반영해 원본 사진으로 장면을 다시 만들어요(AI가 상품을 다시 그리므로 원본과 비교 확인).
-            </p>
+            <>
+              <p className="text-[10px] text-warn">
+                지금 이미지에서 말한 부분만 고치고, 상품은 원본 사진 기준으로 맞춰요. 상품 자체(색·모양·부품 추가/삭제)를 바꾸는 요청은 받지 않아요. 수정 뒤에도 원본 사진과 꼭 비교해 확인해주세요.
+              </p>
+              <button
+                type="button"
+                onClick={() => onRetry()}
+                disabled={busy}
+                title="말로 고쳐도 상품이 계속 다르면, 알려준 부품 개수를 반영해 원본 사진으로 처음부터 다시 그려요 (약 1~2분)"
+                className="border border-paperLine bg-white py-1 text-[11px] font-semibold text-accent disabled:opacity-50"
+              >
+                {busy ? '다시 만드는 중...' : '원본 기준으로 다시 만들기'}
+              </button>
+            </>
           )}
           {editError && <p className="text-[10px] text-warn">{editError}</p>}
         </div>
@@ -1410,7 +1447,16 @@ function ProjectEditor({
                 </span>
               )}
               {mainMode === 'use' && (
-                <span className="block">색상당 AI 이미지 1~2장(재생성 포함)과 검사가 더 들어요. 색상 2개까지 권장해요.</span>
+                <span className="block">색상당 AI 이미지 2~3장(후보 2장을 동시에 만들고, 모두 다르면 1장 더)과 검사가 더 들어요. 색상은 하나씩 순서대로 만들어서 2개까지 권장해요.</span>
+              )}
+              {mainMode === 'use' && (
+                <span className="block">상품만 깨끗하게 나온 사진을 쓰세요 (여러 장 합쳐진 상세페이지 조각·글자 많은 사진은 결과가 이상해질 수 있어요).</span>
+              )}
+              {mainMode === 'use' && (
+                <span className="block">상품 개수를 3개 이상 적으면 부품이 틀릴 확률이 올라가요. 결과를 꼭 원본과 비교하세요.</span>
+              )}
+              {mainMode === 'use' && (
+                <span className="block">아래 &quot;상품 특징 메모&quot;에 &apos;칸막이 2개&apos;처럼 부품 개수를 적으면 사용 장면에서도 그대로 지켜요.</span>
               )}
               {mainMode === 'use' && validPackages.length > 0 && !usePackageOnly && (
                 <span className="block">패키지 메인은 만들지 않아요 (사용 장면은 패키지(세트)에 쓸 수 없어요).</span>
@@ -1464,7 +1510,7 @@ function ProjectEditor({
           )}
           {(batchFiles.length > 0 || batchUrl.trim()) && (
             <label className="grid gap-1 text-[11px] font-semibold text-inkSoft">
-              상품 특징 메모 (AI가 꼭 지킬 내용 - 추가 이미지 전체에 적용)
+              상품 특징 메모 (AI가 꼭 지킬 내용 - 추가 이미지 전체에 적용{mainMode === 'use' ? ', 사용 장면 메인에도 반영돼요' : ''})
               <textarea
                 value={productNote}
                 onChange={(e) => setProductNote(e.target.value)}

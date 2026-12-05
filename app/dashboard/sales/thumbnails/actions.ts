@@ -15,6 +15,7 @@ import {
   fetchImageFromUrl,
   fetchTopSellerReferenceImages,
   describeProductAppearance,
+  describeProductParts,
   generatePackageThumbnailDetailed,
   describeCutProblems,
   generateStagedMainImage,
@@ -40,6 +41,7 @@ import { parsePackages, packageLabel, sameColor } from '@/lib/thumbnailPackage';
 import { placeCountBadge } from '@/lib/packageCompose';
 import { parseBadgeEdit, parsePackageLabel, readBadgeSpec, type BadgeSpec } from '@/lib/badgeEdit';
 import { generateThumbnailCopies, sanitizeThumbnailCopy } from '@/lib/ai';
+import { verifyProductMatch } from '@/lib/outputVerifier';
 import {
   learnStyleBrief,
   learnStyleBriefFromReferences,
@@ -48,6 +50,9 @@ import {
   generateStyledAdditionalImage,
   generateSceneMainImage,
   generateUseSceneMainImage,
+  classifyUseEdit,
+  editUseSceneImage,
+  runUseSceneEdit,
   STYLE_BRIEF_TTL_MS,
   DEFAULT_STYLE_BRIEF,
   type StyleBrief,
@@ -539,6 +544,9 @@ async function runUseMainGeneration(
         // 장면 설명(hint)과 사용자가 덧붙인 수정 요청(note)을 함께 장면 지시로 쓴다
         // 각각 따로 자른다(note는 누적되므로 최신 요청이 남게 뒤에서 자름) - 합쳐서 한 번에 자르면 새 요청이 잘린다
         hint: [(spec.scene.hint || '').slice(0, 300), (spec.note || '').slice(-300)].filter((s) => s.trim()).join('\n') || null,
+        // 상품 특징 메모와 사용자가 알려준 부품 개수(facts)도 생성·검사에 반영한다 (예: "칸막이 2개")
+        productNote: spec.productNote || null,
+        facts: spec.facts,
         deadlineAt,
       });
     } catch (e: any) {
@@ -548,8 +556,14 @@ async function runUseMainGeneration(
     }
     let warning: string | undefined;
     if (result.result === 'fallback') {
-      const why = result.issues.length > 0 ? ` (${result.issues.slice(0, 2).join(' / ')})` : '';
-      warning = `⚠ AI 결과가 원본과 다르거나 글자·로고가 보여서${why} 원본 사진을 상품 중심으로 잘라 썼어요. 사진 속 글자·로고는 지우지 못해요.`;
+      // 부품 개수 불일치 사유("칸막이가 3개로 그려졌어요 (원본은 2개)")가 있으면 맨 앞에 구체적으로 알린다
+      const partIssue = result.issues.find((i) => /개로 그려졌어요 \(원본은 /.test(i));
+      if (partIssue) {
+        warning = `⚠ AI가 여러 번 그렸지만 ${partIssue} 원본 사진을 상품 중심으로 잘라 썼어요. 사진 속 글자·로고는 지우지 못해요. 말로 수정하거나 '원본 기준으로 다시 만들기'를 써보세요.`;
+      } else {
+        const why = result.issues.length > 0 ? ` (${result.issues.slice(0, 2).join(' / ')})` : '';
+        warning = `⚠ AI 결과가 원본과 다르거나 글자·로고가 보여서${why} 원본 사진을 상품 중심으로 잘라 썼어요. 사진 속 글자·로고는 지우지 못해요. 말로 수정하거나 '원본 기준으로 다시 만들기'를 써보세요.`;
+      }
     } else if (result.result === 'skipped') {
       warning = '⚠ 원본과 같은 상품인지 자동 검사를 하지 못했어요. 원본 사진과 꼭 비교해 확인해주세요.';
     }
@@ -562,9 +576,14 @@ async function runUseMainGeneration(
     if (upErr) throw new Error(`사용 장면을 저장하지 못했어요 (${upErr.message})`);
     const outputUrl = supabase.storage.from(BUCKET).getPublicUrl(outPath).data.publicUrl + `?v=${Date.now()}`;
 
+    // 사진에서 읽은 부품 명세를 행에 보관한다 (말로 수정할 때 같은 명세로 검사하려고). 못 읽었으면 style_spec은 건드리지 않는다.
     const { error: updateErr } = await supabase
       .from('thumbnail_images')
-      .update({ output_image_url: outputUrl, error: warning || null })
+      .update({
+        output_image_url: outputUrl,
+        error: warning || null,
+        ...(result.parts ? { style_spec: { ...spec, parts: result.parts } } : {}),
+      })
       .eq('id', imageId);
     if (updateErr) throw new Error(`사용 장면을 저장하지 못했어요 (${updateErr.message})`);
     revalidatePath(PATH);
@@ -637,8 +656,11 @@ const MAX_ADDITIONAL = 8;
 const BATCH_DEADLINE_MS = 235_000;
 // 사용 장면(메인)은 생성+검사+재생성이 한 색상에 최대 수 분까지 걸릴 수 있어서, 이 시간이 지나면 시작하지 않고
 // (USE_START_DEADLINE_MS), 두 번째 생성은 이 시각(USE_RETRY_DEADLINE_MS)을 넘기면 하지 않고 원본 크롭으로 대체한다.
-const USE_START_DEADLINE_MS = 145_000;
-const USE_RETRY_DEADLINE_MS = 165_000; // 재생성 뒤 검사·원본 크롭 대체·업로드 시간까지 280초 안에 들도록 여유를 둔다
+// (아래 값은 실측이 아닌 추정: 부품 명세 ~10초 + 후보 2장 동시 생성·검사 ~60초(생성 1회 제한 90초) + 재생성·검사 ~60초 + 원본 크롭 대체·업로드 ~20초가
+//  280초 안에 들도록 보수적으로 잡았다. 후보 2장은 동시에 만들어 한 색상 시간은 1장일 때와 비슷하지만, 색상끼리는 순서대로 처리한다 - 아래 mapLimit 참고)
+const USE_START_DEADLINE_MS = 130_000;
+const USE_RETRY_DEADLINE_MS = 150_000; // 이 시각 뒤에는 재생성하지 않고 원본 크롭으로 대체 (재생성 최대 90초 + 검사·대체·업로드가 280초 안에 들도록)
+const USE_EDIT_MAX_CHARS = 300; // 사용 장면 말로 수정 요청 길이 제한(서버)
 
 // 한 색상 묶음의 컷별 한국어 문구와 원본 사진별 외형 명세를 준비해서, 만들 이미지
 // 작업 목록을 돌려준다. 컷은 스타일의 컷 목록을 순서대로(모자라면 반복), 원본
@@ -1069,11 +1091,14 @@ export async function generateThumbnailBatch(
       ...(mainPrompt ? { hint: mainPrompt } : {}),
     },
     ...(productName ? { productName } : {}),
+    // 상품 특징 메모(예: "칸막이 2개")를 사용 장면 생성·검사에도 반영한다 (예전엔 추가 이미지 경로에서만 쓰였다)
+    ...(productNote ? { productNote } : {}),
   };
   let sceneSkipped = 0;
   let useSkipped = 0;
   const mainOutcomes = (
-    await mapLimit(entries, 2, async ([label, sources]): Promise<MainOutcome[]> => {
+    // 사용 장면은 색상 하나가 후보 2장을 동시에 만들어(Gemini 동시 호출 2배) 색상끼리는 1개씩 순서대로 처리한다. 그 외 모드는 기존대로 2개씩.
+    await mapLimit(entries, makeUseMain ? 1 : 2, async ([label, sources]): Promise<MainOutcome[]> => {
       let sel = supabase.from('thumbnail_images').select('id, style_spec').eq('project_id', projectId).eq('kind', 'main');
       sel = label ? sel.eq('color_label', label) : sel.is('color_label', null);
       const { data: existing, error: selErr } = await sel;
@@ -1653,6 +1678,7 @@ export async function retryThumbnailImage(
   if (img.kind === 'main' && isUseMainSpec(img.style_spec)) {
     let useSpec = readUseMainSpec(img.style_spec);
     if (!useSpec) return { error: '사용 장면 설정을 읽지 못했어요. 이미지를 삭제하고 다시 만들어주세요.' };
+    useSpec = { ...useSpec, editCount: 0 }; // 처음부터 다시 만들면 수정 누적 횟수(열화 안내용)를 초기화
     if (extra) {
       useSpec = { ...useSpec, note: [useSpec.note, extra].filter(Boolean).join('\n').slice(-600) };
       const { error: saveErr } = await supabase
@@ -1802,27 +1828,77 @@ export async function editThumbnailImage(
     }
   }
 
-  // 대표 사용 장면: AI 완성본을 고치지 않고, 요청을 장면 요청(note)에 덧붙여 원본 사진으로 장면 전체를 다시 만들고 원본과 대조 검증한다.
+  // 대표 사용 장면: 처음부터 다시 그리지 않고, 지금 결과를 원본(상품 외형의 정답)과 함께 AI에 보여 요청한 부분만 고친다.
+  // 요청 분류 -> (상품 자체 변경이면 거절) -> 편집 -> 원본 기준 검사 -> 틀리면 1회 재편집 -> 그래도 틀리면 현재 이미지를 그대로 둔다.
+  // (예전엔 요청을 note에 쌓아 처음부터 다시 만들어서 같은 오류가 반복되고 요청이 쌓일수록 흐려졌다.)
   if (img.kind === 'main' && isUseMainSpec(img.style_spec)) {
-    if (!img.input_image_url) return { error: '원본 사진이 없어서 사용 장면을 다시 만들 수 없어요. 이미지를 삭제하고 다시 만들어주세요.' };
+    if (!img.input_image_url) return { error: '원본 사진이 없어서 사용 장면을 수정할 수 없어요. 이미지를 삭제하고 다시 만들어주세요.' };
     const useSpec = readUseMainSpec(img.style_spec);
     if (!useSpec) return { error: '사용 장면 설정을 읽지 못했어요. 이미지를 삭제하고 다시 만들어주세요.' };
+    if (prompt.length > USE_EDIT_MAX_CHARS) {
+      return { error: `수정 요청은 ${USE_EDIT_MAX_CHARS}자까지 적을 수 있어요 (지금 ${prompt.length}자). 줄여서 다시 적어주세요.` };
+    }
     try {
-      const src = await fetchImageFromUrl(img.input_image_url);
-      const reqText = prompt.trim().slice(0, 400);
-      // 누적 요청은 최신이 남게 뒤에서 600자로 자른다
-      const nextSpec: UseMainSpec = { ...useSpec, note: [useSpec.note, reqText].filter(Boolean).join('\n').slice(-600) };
-      const { error: saveErr } = await supabase
+      const startedAt = Date.now();
+      const [src, cur] = await Promise.all([fetchImageFromUrl(img.input_image_url), fetchImageFromUrl(img.output_image_url)]);
+      // 생성 때 읽어 둔 부품 명세를 쓰고(같은 기준으로 검사), 없으면 지금 읽는다 (못 읽으면 명세 없이 진행)
+      const parts = useSpec.parts ?? (await describeProductParts(src, useSpec.productNote).catch(() => null));
+      const productHint = useSpec.productName ? `상품명: ${useSpec.productName}` : null;
+      const r = await runUseSceneEdit({
+        instruction: prompt,
+        currentFacts: useSpec.facts,
+        parts,
+        startedAt,
+        classify: (ins, p) => classifyUseEdit(ins, p),
+        edit: (a) => editUseSceneImage({ current: cur, original: src, instruction: prompt, parts: a.parts, intent: a.intent, fixNote: a.fixNote }),
+        verify: (buf, p) => verifyProductMatch(src, buf, { productHint, sceneUse: true, parts: p }),
+      });
+      if (r.status === 'rejected') return { error: r.message };
+      if (r.status === 'failed') {
+        // 이미지·행은 그대로 둔다. 다만 사용자가 알려준 부품 개수는 "원본 기준으로 다시 만들기"에 쓰이도록 따로 보관한다 (실패해도 사실은 유효)
+        let note = '';
+        if (JSON.stringify(r.facts) !== JSON.stringify(useSpec.facts || [])) {
+          const { error: factErr } = await supabase
+            .from('thumbnail_images')
+            .update({ style_spec: { ...useSpec, ...(r.facts.length > 0 ? { facts: r.facts } : {}) } })
+            .eq('id', imageId);
+          if (!factErr) note = " 알려주신 부품 개수는 기억해 뒀으니 '원본 기준으로 다시 만들기'를 누르면 반영해요.";
+        }
+        return { error: `${r.message}${note}` };
+      }
+
+      const outPath = `thumbnails/${img.project_id}/${imageId}-output.jpg`;
+      await archiveOutput(supabase, BUCKET, outPath); // 수정 직전 버전을 보관해 "되돌리기"가 수정 전으로 돌아가게 한다
+      const { error: upErr } = await supabase.storage.from(BUCKET).upload(outPath, await enforceThumbnailSize(r.buffer), {
+        contentType: 'image/jpeg',
+        upsert: true,
+      });
+      if (upErr) return { error: `수정한 이미지를 저장하지 못했어요 (${upErr.message})` };
+      const outputUrl = supabase.storage.from(BUCKET).getPublicUrl(outPath).data.publicUrl + `?v=${Date.now()}`;
+      const editCount = Math.min((useSpec.editCount || 0) + 1, 99);
+      const nextSpec: UseMainSpec = {
+        ...useSpec,
+        ...(r.facts.length > 0 ? { facts: r.facts } : {}),
+        ...(r.parts ? { parts: r.parts } : {}),
+        editCount,
+      };
+      const checkWarning = r.skipped ? '⚠ 수정 결과가 원본과 같은 상품인지 자동 검사를 하지 못했어요. 원본 사진과 꼭 비교해 확인해주세요.' : null;
+      const { error: updateErr } = await supabase
         .from('thumbnail_images')
-        .update({ style_spec: nextSpec, effect_prompt: prompt })
+        .update({ output_image_url: outputUrl, error: checkWarning, effect_prompt: prompt, style_spec: nextSpec })
         .eq('id', imageId);
-      if (saveErr) return { error: `요청을 저장하지 못했어요: ${saveErr.message}` };
-      const r = await runUseMainGeneration(supabase, imageId, img.project_id, src, nextSpec);
-      if ('error' in r) return r;
+      if (updateErr) return { error: `수정한 이미지를 저장하지 못했어요 (${updateErr.message})` };
+      revalidatePath(PATH);
+      const message = [
+        checkWarning,
+        editCount >= 3 ? "수정이 쌓이면 상품이 점점 달라질 수 있어요. '원본 기준으로 다시 만들기'를 권해요." : null,
+      ]
+        .filter(Boolean)
+        .join(' ');
       return {
         success: true,
-        url: r.url,
-        message: r.warning || '사용 장면은 AI가 상품을 다시 그려서 모양·색이 달라질 수 있어요. 원본 사진과 꼭 비교해 확인해주세요.',
+        url: outputUrl,
+        message: message || '수정했어요. 사용 장면은 AI가 그린 그림이라 원본 사진과 꼭 비교해 확인해주세요.',
       };
     } catch (e: any) {
       return { error: e?.message || String(e) };

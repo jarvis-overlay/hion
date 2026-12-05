@@ -61,12 +61,135 @@ export function sortMainRowsCutoutFirst<T extends { style_spec?: unknown }>(rows
   return [...rows].sort((a, b) => rank(a.style_spec) - rank(b.style_spec));
 }
 
+// ---------------------------------------------------------------------------
+// 사용 장면의 "부품 명세" (상품 한 대 기준 부품 이름·개수). 순수 함수만 둔다 (의존 없음 - 시험·순환 import 방지).
+// ---------------------------------------------------------------------------
+export interface ProductPart {
+  name: string;
+  count: number; // 상품 한 대 기준 개수
+  certain: boolean; // 사진에서 확실히 센 것만 true (가려져 확신 못 하면 false -> 검사에서 비교하지 않는다)
+  position?: string;
+  source: 'photo' | 'user'; // 'user' = 사용자 메모/요청에서 온 값
+}
+
+export interface PartsSpec {
+  category: string;
+  summary: string; // 글머리표 외형 명세 (생성 프롬프트용)
+  parts: ProductPart[];
+  absent: string[]; // 원본에 없는 부품 이름
+}
+
+// 사용자가 알려준 "원본의 사실" (예: 칸막이 2개). 이후 모든 재생성·재편집에서 사진에서 읽은 명세보다 우선한다.
+export interface PartFact {
+  part: string;
+  count: number;
+}
+
+const MAX_PARTS = 12;
+const MAX_FACTS = 20;
+
+const cleanStr = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+
+// 부품 이름 비교용 키 (공백·대소문자 무시)
+export function partKey(name: string): string {
+  return String(name || '').replace(/\s+/g, '').toLowerCase();
+}
+
+function partNameMatches(a: string, b: string): boolean {
+  const x = partKey(a);
+  const y = partKey(b);
+  if (!x || !y) return false;
+  if (x === y) return true;
+  // "칸막이" <-> "칸막이 칸" 같은 표기 차이 (너무 짧은 이름은 포함 비교를 하지 않는다)
+  return x.length >= 2 && y.length >= 2 && (x.includes(y) || y.includes(x));
+}
+
+// 비전 모델/DB에서 온 값을 안전한 PartsSpec으로 정리한다 (잘못되면 null)
+export function normalizePartsSpec(raw: unknown): PartsSpec | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as any;
+  const parts: ProductPart[] = [];
+  if (Array.isArray(r.parts)) {
+    for (const p of r.parts) {
+      if (parts.length >= MAX_PARTS) break;
+      if (!p || typeof p !== 'object') continue;
+      const name = cleanStr(p.name, 30);
+      const count = typeof p.count === 'number' ? p.count : Number(p.count);
+      if (!name || !Number.isInteger(count) || count < 0 || count > 50) continue;
+      const position = cleanStr(p.position, 40);
+      parts.push({
+        name,
+        count,
+        certain: p.certain === true,
+        ...(position ? { position } : {}),
+        source: p.source === 'user' ? 'user' : 'photo',
+      });
+    }
+  }
+  const absent = Array.isArray(r.absent)
+    ? (r.absent as unknown[]).map((a) => cleanStr(a, 30)).filter(Boolean).slice(0, MAX_PARTS)
+    : [];
+  const summary = cleanStr(r.summary, 600);
+  const category = cleanStr(r.category, 40);
+  if (parts.length === 0 && !summary && absent.length === 0) return null;
+  return { category, summary, parts, absent };
+}
+
+export function normalizeFacts(raw: unknown): PartFact[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PartFact[] = [];
+  for (const f of raw) {
+    if (!f || typeof f !== 'object') continue;
+    const part = cleanStr((f as any).part, 30);
+    const count = typeof (f as any).count === 'number' ? (f as any).count : Number((f as any).count);
+    if (!part || !Number.isInteger(count) || count < 0 || count > 50) continue;
+    const i = out.findIndex((x) => partKey(x.part) === partKey(part));
+    if (i >= 0) out[i] = { part, count }; // 같은 부품은 뒤의 값이 이긴다
+    else out.push({ part, count });
+  }
+  return out.slice(-MAX_FACTS);
+}
+
+// 기존 facts에 새 facts를 합친다 (같은 부품은 덮어쓰기, 최대 20개 - 넘치면 오래된 것부터 버린다)
+export function mergeFacts(base: PartFact[] | undefined, add: PartFact[] | undefined): PartFact[] {
+  return normalizeFacts([...(base || []), ...(add || [])]);
+}
+
+// 사진에서 읽은 부품 명세에 사용자 facts를 덮어쓴 "실제로 쓸 명세". facts가 없으면 parts 그대로.
+export function effectiveParts(parts: PartsSpec | null | undefined, facts: PartFact[] | undefined): PartsSpec | null {
+  const fs = facts || [];
+  if (fs.length === 0) return parts ?? null;
+  const out: PartsSpec = parts
+    ? { ...parts, parts: parts.parts.map((p) => ({ ...p })), absent: [...parts.absent] }
+    : { category: '', summary: '', parts: [], absent: [] };
+  for (const f of fs) {
+    // 정확히 같은 이름을 먼저 찾고, 없을 때만 부분 일치(후보가 정확히 1개일 때만) - "서랍"이 "서랍 손잡이"를 덮어쓰지 않게
+    let i = out.parts.findIndex((p) => partKey(p.name) === partKey(f.part));
+    if (i < 0) {
+      const cands = out.parts.map((p, idx) => (partNameMatches(p.name, f.part) ? idx : -1)).filter((idx) => idx >= 0);
+      i = cands.length === 1 ? cands[0] : -1;
+    }
+    if (i >= 0) out.parts[i] = { ...out.parts[i], count: f.count, certain: true, source: 'user' };
+    else out.parts.push({ name: f.part, count: f.count, certain: true, source: 'user' });
+    if (f.count > 0) out.absent = out.absent.filter((a) => !partNameMatches(a, f.part));
+  }
+  return out;
+}
+
 // 사용 장면 행의 style_spec (readyCutout/sources는 없다 - 원본 사진만 참고해 장면 전체를 그린다)
 export interface UseMainSpec {
   mainUse: true;
   scene: { background: string; props: string; lighting: string; hint?: string };
   productName?: string;
   note?: string;
+  // 사용자가 적은 상품 특징 메모 (예: "칸막이 2개") - 사용 장면 생성·검사에 반영
+  productNote?: string;
+  // 사용자가 알려준 원본의 부품 개수 사실 (수정 요청에서 "칸막이는 원래 2개야"처럼). parts 명세보다 우선
+  facts?: PartFact[];
+  // 말로 수정한 횟수 (많이 쌓이면 상품이 점점 달라질 수 있어 안내)
+  editCount?: number;
+  // 마지막 생성/수정에서 읽은 부품 명세 (수정 때 같은 명세로 검사하려고 보관)
+  parts?: PartsSpec;
 }
 
 export function readUseMainSpec(styleSpec: unknown): UseMainSpec | null {
@@ -77,11 +200,21 @@ export function readUseMainSpec(styleSpec: unknown): UseMainSpec | null {
   const hint = str(sc.hint, 400);
   const productName = str(s.productName, 120);
   const note = str(s.note, 800); // "요청 적고 다시 생성"이 note를 읽으므로 반드시 보존
+  // 아래 새 필드도 반드시 복사한다 (알려진 키만 복사하는 화이트리스트라 빠지면 저장해도 사라진다)
+  const productNote = str(s.productNote, 400);
+  const facts = normalizeFacts(s.facts);
+  const ec = typeof s.editCount === 'number' ? s.editCount : Number(s.editCount);
+  const editCount = Number.isInteger(ec) && ec > 0 ? Math.min(ec, 99) : 0;
+  const parts = normalizePartsSpec(s.parts);
   return {
     mainUse: true,
     scene: { background: str(sc.background, 400), props: str(sc.props, 400), lighting: str(sc.lighting, 400), ...(hint ? { hint } : {}) },
     ...(productName ? { productName } : {}),
     ...(note ? { note } : {}),
+    ...(productNote ? { productNote } : {}),
+    ...(facts.length > 0 ? { facts } : {}),
+    ...(editCount > 0 ? { editCount } : {}),
+    ...(parts ? { parts } : {}),
   };
 }
 
