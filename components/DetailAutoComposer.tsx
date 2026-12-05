@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { shrinkImageForUpload } from '@/lib/clientImage';
 import {
   uploadDetailSources,
@@ -41,6 +41,8 @@ interface SourceItem {
   error?: string;
   analysisFailed?: boolean;
   overlaysRemoved?: number;
+  startedAt?: number; // 이 사진 묶음 처리를 시작한 시각 (경과 시간 표시용)
+  timings?: { analyzeMs: number; cleanMs: number };
 }
 
 type Stage = 'idle' | 'upload' | 'recolor' | 'flow' | 'plan' | 'generate' | 'done';
@@ -111,6 +113,13 @@ export default function DetailAutoComposer({ project, sectionCount }: { project:
 
   const [stage, setStage] = useState<Stage>('idle');
   const [uploadProgress, setUploadProgress] = useState({ done: 0, total: 0 });
+  // 사진 분석 중에 경과 시간을 1초마다 갱신해서 보여준다 (멈춘 건지 일하는 중인지 알 수 있게)
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  useEffect(() => {
+    if (stage !== 'upload') return;
+    const id = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [stage]);
   const [genProgress, setGenProgress] = useState({ done: 0, total: 0 });
   const [error, setError] = useState<string | null>(null);
 
@@ -190,15 +199,16 @@ export default function DetailAutoComposer({ project, sectionCount }: { project:
     const uploaded: UploadedPhoto[] = [];
     let doneCount = 0;
     for (const group of chunks(items, CHUNK)) {
-      group.forEach((it) => patchSource(it.id, { status: 'uploading', error: undefined }));
+      const groupStartedAt = Date.now();
+      group.forEach((it) => patchSource(it.id, { status: 'uploading', error: undefined, startedAt: groupStartedAt, timings: undefined }));
       const fd = new FormData();
       group.forEach((it) => fd.append('images', it.file));
       let results: Awaited<ReturnType<typeof uploadDetailSources>> = [];
       try {
-        // 서버가 응답 없이 멈춰도 화면이 끝없이 "분석 중..."에 머물지 않게 4분이 넘으면 이 묶음은 실패로 처리하고 다음으로 간다
+        // 서버가 응답 없이 멈춰도 화면이 끝없이 "분석 중..."에 머물지 않게 2분 10초가 넘으면 이 묶음은 실패로 처리하고 다음으로 간다
         let guard: ReturnType<typeof setTimeout> | undefined;
         const timedOut = new Promise<never>((_, reject) => {
-          guard = setTimeout(() => reject(new Error('서버 응답이 너무 오래 걸려요. 이 사진들은 건너뛰었어요. 다시 시도해주세요.')), 240_000);
+          guard = setTimeout(() => reject(new Error('서버 응답이 너무 오래 걸려요. 이 사진들은 건너뛰었어요. 다시 시도해주세요.')), 130_000);
         });
         try {
           results = await Promise.race([uploadDetailSources(project.id, fd), timedOut]);
@@ -213,7 +223,7 @@ export default function DetailAutoComposer({ project, sectionCount }: { project:
         if (!r || 'error' in r) {
           patchSource(it.id, { status: 'error', error: r?.error ?? '업로드 실패' });
         } else {
-          patchSource(it.id, { status: 'done', analysisFailed: !r.analysis, overlaysRemoved: r.overlaysRemoved });
+          patchSource(it.id, { status: 'done', analysisFailed: !r.analysis, overlaysRemoved: r.overlaysRemoved, timings: r.timings });
           uploaded.push({ name: it.file.name, colorLabel: it.colorLabel, url: r.url, analysis: r.analysis });
         }
       });
@@ -632,10 +642,15 @@ export default function DetailAutoComposer({ project, sectionCount }: { project:
                   className="border border-paperLine bg-white px-2 py-1 text-xs flex-1 min-w-0"
                 />
                 <span className="text-[11px] shrink-0">
-                  {s.status === 'uploading' && <span className="text-inkSoft">분석 중...</span>}
+                  {s.status === 'uploading' && (
+                    <span className="text-inkSoft">
+                      분석 중... {s.startedAt ? `${Math.max(0, Math.round((nowTick - s.startedAt) / 1000))}초` : ''}
+                    </span>
+                  )}
                   {s.status === 'done' && !s.analysisFailed && (
                     <span className="text-profit">
                       분석 완료{s.overlaysRemoved ? ` · 글자/아이콘 ${s.overlaysRemoved}곳 제거` : ''}
+                      {s.timings ? ` · 분석 ${Math.round(s.timings.analyzeMs / 1000)}초, 글자 지우기 ${Math.round(s.timings.cleanMs / 1000)}초` : ''}
                     </span>
                   )}
                   {s.status === 'done' && s.analysisFailed && <span className="text-warn">분석 실패</span>}

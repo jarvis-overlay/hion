@@ -829,9 +829,12 @@ export type UploadedSource =
       analysis: SourceAnalysis | null;
       analysisError: string | null;
       overlaysRemoved: number; // 지운 글자/아이콘 영역 수
+      timings?: { analyzeMs: number; cleanMs: number }; // 단계별 걸린 시간 (화면에 보여줘서 어디서 느린지 알 수 있게)
     };
 
-const UPLOAD_ANALYZE_BUDGET_MS = 150_000;
+// 업로드 한 번(사진 3장 묶음)이 Cloudflare 제한(100초)을 넘기면 연결이 끊겨 오류만 보인다. 그 안에 끝내려고 제한을 둔다.
+const UPLOAD_ANALYZE_BUDGET_MS = 80_000;
+const OVERLAY_CLEAN_DEADLINE_MS = 55_000;
 
 async function uploadAndAnalyze(
   supabase: ReturnType<typeof createClient>,
@@ -855,19 +858,31 @@ async function uploadAndAnalyze(
   // 분석이나 지우기가 실패해도 사진 자체는 올라간 것으로 처리한다 (색상 라벨을 붙였다면 그걸 믿고 쓸 수 있음).
   // 전체 시간 예산(150초): 외부 AI가 느려도 이 요청이 끝없이 이어져 화면이 "분석 중..."에서 멈추지 않게 한다.
   // 시간이 넘으면 분석·글자 지우기를 포기하고 올라간 원본 사진을 그대로 쓴다.
-  type CleanRes = Awaited<ReturnType<typeof removeOverlays>>;
-  const work = Promise.allSettled([analyzeSourceImage({ buffer, mimeType }), removeOverlays(buffer, mimeType)]);
-  let budgetTimer: ReturnType<typeof setTimeout> | undefined;
-  const budget = new Promise<'timeout'>((resolve) => {
-    budgetTimer = setTimeout(() => resolve('timeout'), UPLOAD_ANALYZE_BUDGET_MS);
-  });
-  const raced = await Promise.race([work, budget]);
-  if (budgetTimer) clearTimeout(budgetTimer);
+  // 둘을 따로 시간 제한한다: 한쪽이 늦어도 다른 쪽 결과는 버리지 않는다. 글자 지우기는 제한 시간이
+  // 되면 그때까지 지운 결과를 돌려주고(removeOverlays의 deadlineMs), 분석은 못 끝내면 "분석 실패"로 넘어간다.
   const timeoutReason = new Error('분석 시간이 너무 오래 걸려서 건너뛰었어요. 사진은 올라갔어요.');
-  const analysisRes: PromiseSettledResult<SourceAnalysis> =
-    raced === 'timeout' ? { status: 'rejected', reason: timeoutReason } : raced[0];
-  const cleanRes: PromiseSettledResult<CleanRes> =
-    raced === 'timeout' ? { status: 'rejected', reason: timeoutReason } : raced[1];
+  const withBudget = async <T,>(p: Promise<T>): Promise<{ res: PromiseSettledResult<T>; ms: number }> => {
+    const t0 = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<PromiseSettledResult<T>>((resolve) => {
+      timer = setTimeout(() => resolve({ status: 'rejected', reason: timeoutReason }), UPLOAD_ANALYZE_BUDGET_MS);
+    });
+    const settled = p.then(
+      (value): PromiseSettledResult<T> => ({ status: 'fulfilled', value }),
+      (reason): PromiseSettledResult<T> => ({ status: 'rejected', reason })
+    );
+    const res = await Promise.race([settled, timeout]);
+    if (timer) clearTimeout(timer);
+    return { res, ms: Date.now() - t0 };
+  };
+  const [analysisOut, cleanOut] = await Promise.all([
+    withBudget(analyzeSourceImage({ buffer, mimeType })),
+    withBudget(removeOverlays(buffer, mimeType, undefined, { deadlineMs: OVERLAY_CLEAN_DEADLINE_MS })),
+  ]);
+  const analysisRes = analysisOut.res;
+  const cleanRes = cleanOut.res;
+  const timings = { analyzeMs: analysisOut.ms, cleanMs: cleanOut.ms };
+  console.log(`[상세 업로드] 분석 ${analysisOut.ms}ms / 글자 지우기 ${cleanOut.ms}ms / 사진 ${Math.round(buffer.length / 1024)}KB`);
   let analysis: SourceAnalysis | null = null;
   let analysisError: string | null = null;
   if (analysisRes.status === 'fulfilled') analysis = analysisRes.value;
@@ -895,7 +910,7 @@ async function uploadAndAnalyze(
       overlaysRemoved = cleanRes.value.removed;
     }
   }
-  return { success: true, url, analysis, analysisError, overlaysRemoved };
+  return { success: true, url, analysis, analysisError, overlaysRemoved, timings };
 }
 
 // 한 번에 최대 3장 (서버에서 동시에 올리고 분석). 결과는 받은 순서와 같은 순서로 돌려준다.

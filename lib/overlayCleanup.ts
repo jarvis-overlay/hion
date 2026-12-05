@@ -320,18 +320,40 @@ export async function inpaintRects(buffer: Buffer, rects: PxRect[]): Promise<Buf
 
 // 글자/아이콘을 찾아서 지운다. 결과를 다시 검사해서 남은 게 있으면 한 번 더(최대 3번)
 // 지운다. 검사/지우기가 실패해도 이미지 생성 전체를 막지 않고 원본을 그대로 돌려준다.
+// opts.deadlineMs: 이 시간(ms)이 지나면 더 기다리지 않고 그때까지 지운 결과를 돌려준다.
+// (업로드 요청은 Cloudflare가 100초에서 끊으므로, 오래 걸리는 사진 때문에 요청 전체가 끊기지 않게 한다)
 export async function removeOverlays(
   buffer: Buffer,
   mimeType: string,
-  detect: DetectRegions = detectOverlayRegionsTiled
+  detect: DetectRegions = detectOverlayRegionsTiled,
+  opts: { deadlineMs?: number } = {}
 ): Promise<{ buffer: Buffer; mimeType: string; removed: number; error: string | null; coverage: number; textHeavy: boolean }> {
   let current = buffer;
   let currentMime = mimeType;
   let removed = 0;
   let coverage = 0;
+  const startedAt = Date.now();
+  const deadlineAt = opts.deadlineMs ? startedAt + opts.deadlineMs : Infinity;
   try {
     for (let pass = 0; pass < 3; pass++) {
-      const regions = await detect(current, currentMime);
+      // 두 번째 검사부터는 시간이 넉넉할 때만 시작한다
+      if (pass > 0 && Date.now() > startedAt + (deadlineAt - startedAt) * 0.5) break;
+      let detectTimer: ReturnType<typeof setTimeout> | undefined;
+      const detecting = detect(current, currentMime);
+      const regions: OverlayRegion[] | null = opts.deadlineMs
+        ? await Promise.race([
+            detecting,
+            new Promise<null>((resolve) => {
+              detectTimer = setTimeout(() => resolve(null), Math.max(1, deadlineAt - Date.now()));
+            }),
+          ]).finally(() => {
+            if (detectTimer) clearTimeout(detectTimer);
+          })
+        : await detecting;
+      if (regions === null) {
+        console.error('[overlayCleanup] 글자 검출이 시간 안에 끝나지 않아 지금까지 지운 결과를 씁니다');
+        break;
+      }
       if (regions.length === 0) break;
       const meta = await sharp(current).metadata();
       const W = meta.width || 0;
