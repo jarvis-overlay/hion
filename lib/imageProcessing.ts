@@ -26,7 +26,7 @@ import { DETAIL_IMAGE_WIDTH, THUMBNAIL_IMAGE_SIZE } from './imageSpecs';
 import { packageGrid } from './thumbnailPackage';
 import { composeTemplate } from './packageCompose';
 import { refineCutoutWithAiMask } from './aiMask';
-import { solidifyHollowCutout } from '@/lib/cutoutSolid';
+import { solidifyHollowCutout, guardWhiteCanvasCutout } from '@/lib/cutoutSolid';
 import { resolveTemplate, BADGE_STRIP, type TemplateChoice } from './packageTemplates';
 import { normalizePartsSpec, type PartsSpec } from './mainMode';
 
@@ -1215,6 +1215,30 @@ export function describeCutProblems(r: { clipped: CutSide[]; lowRes: boolean }, 
   return out;
 }
 
+// 흰 배경 위에 올릴 누끼(대표 누끼·패키지 합성). 예전 removeWhiteBackground는 흰색에 가까운 픽셀을 전부 지워서
+// 흰 상품(흰 수납함 등)의 몸통·음영이 사라지고 베이지색 부품 몇 개만 남았다. 지금은
+// ① 사진 가장자리와 이어진 순백만 배경으로 지우고(상품 안쪽 흰색은 유지) ② 윤곽이 끊겨 속이 빈 곳을 채우고
+// ③ 그래도 속이 비었으면(상품 껍질 면적의 절반 미만) 껍질 전체를 불투명하게 둔다. 결과는 흰 배경에 놓이므로 ③의 흰 빈 곳은 티가 나지 않는다.
+async function cutoutForWhiteCanvas(img: Buffer): Promise<Buffer> {
+  const opaqueFraction = async (png: Buffer) => {
+    // 알파는 마지막 채널 (RGBA면 4번째)
+    const st = await sharp(png).ensureAlpha().stats();
+    return st.channels[st.channels.length - 1].mean / 255;
+  };
+  let cut = await removeWhiteBackgroundEdge(img, true);
+  // 배경이 순백이 아니라서(회색기) 거의 안 지워졌으면 판정을 넓혀 다시 지운다
+  if ((await opaqueFraction(cut)) > 0.92) cut = await removeWhiteBackgroundEdge(img, false);
+  cut = await fillHollowCutout(cut);
+  try {
+    const g = await guardWhiteCanvasCutout(img, cut);
+    if (g.report.applied) console.warn(`[cutout] 흰 상품 누끼가 속이 비어 껍질로 채웠어요 (남은 비율 ${g.report.ratio.toFixed(2)})`);
+    return g.buffer;
+  } catch (e: any) {
+    console.warn('[cutout] 흰 캔버스 보정 실패, 그대로 사용:', e?.message || e);
+    return cut;
+  }
+}
+
 async function buildProductCutout(
   productImage: { buffer: Buffer; mimeType: string },
   colorHint?: string
@@ -1224,7 +1248,7 @@ async function buildProductCutout(
   const make = async (pad: number) => {
     const cropped = await cropByBox(productImage.buffer, box, pad);
     const cleaned = await cleanProductPhotoForCutout(cropped, productImage.mimeType, hint);
-    let cutout = await removeWhiteBackground(cleaned.buffer);
+    let cutout = await cutoutForWhiteCanvas(cleaned.buffer);
     // 색상을 지정한 경우(한 사진에 여러 색상이 같이 있을 수 있음): 옆 상품이 크롭에 걸쳐 남은 조각·얼룩은 지운다
     if (hint) cutout = await keepMainComponents(cutout);
     return { cutout, sides: await touchedSides(cutout) };

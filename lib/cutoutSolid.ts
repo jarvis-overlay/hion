@@ -194,3 +194,92 @@ export async function solidifyHollowCutout(png: Buffer, minGrowth = 1.6): Promis
   const buffer = await sharp(out, { raw: { width: W, height: H, channels: 4 } }).png().toBuffer();
   return { buffer, report: { applied: true, growth } };
 }
+
+// ---------------------------------------------------------------------------
+// 흰 캔버스용 누끼 안전장치
+// 흰 상품(흰 수납함 등)은 몸통이 배경과 같은 흰색이라 "흰색을 지우는" 누끼가 몸통까지 지워서 베이지색 부품 몇 개만 남는다.
+// 결과가 흰 배경 위에 놓일 것이라면, 의심스러운 경우 "사진에서 흰색이 아닌 픽셀(상품+그림자)을 감싸는 볼록 껍질"을
+// 통째로 불투명하게 두는 것이 가장 안전하다 (껍질 안의 흰 빈 곳은 흰 배경 위에서 티가 나지 않고, 상품 픽셀은 원본 그대로다).
+// ---------------------------------------------------------------------------
+export interface WhiteCanvasGuardReport {
+  applied: boolean; // 껍질로 채웠는가
+  ratio: number; // 누끼 면적 / 상품 껍질 면적 (낮을수록 속이 빈 것)
+  hullFraction: number; // 껍질 면적 / 이미지 면적 (참고용)
+}
+
+const INK = 245; // 세 채널 중 가장 어두운 값이 이보다 작으면 "흰색이 아님(상품·그림자)"
+
+export async function guardWhiteCanvasCutout(
+  source: Buffer, // 누끼를 만든 흰 배경 사진 (누끼와 같은 크기)
+  cutoutPng: Buffer, // 흰색을 지운 누끼 (RGBA)
+  minRatio = 0.5
+): Promise<{ buffer: Buffer; report: WhiteCanvasGuardReport }> {
+  const none = (ratio = 1, hullFraction = 0) => ({ buffer: cutoutPng, report: { applied: false, ratio, hullFraction } });
+  const meta = await sharp(cutoutPng).metadata();
+  const W = meta.width || 0;
+  const H = meta.height || 0;
+  if (!W || !H) return none();
+  const scale = Math.min(1, 360 / Math.max(W, H));
+  const w = Math.max(8, Math.round(W * scale));
+  const h = Math.max(8, Math.round(H * scale));
+
+  const aRes = await sharp(cutoutPng).ensureAlpha().extractChannel(3).resize(w, h, { fit: 'fill', kernel: 'linear' }).raw().toBuffer({ resolveWithObject: true });
+  const ac = aRes.info.channels;
+  const alphaMask = new Uint8Array(w * h);
+  let aCount = 0;
+  let minX = w, minY = h, maxX = -1, maxY = -1;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (aRes.data[(y * w + x) * ac] > ON) {
+        alphaMask[y * w + x] = 1;
+        aCount++;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (aCount === 0) return none(0, 0);
+
+  const iRes = await sharp(source).flatten({ background: '#ffffff' }).removeAlpha().resize(w, h, { fit: 'fill', kernel: 'linear' }).raw().toBuffer({ resolveWithObject: true });
+  const ic = iRes.info.channels;
+  // 같은 사진에 옆 상품 조각이 걸쳐 있을 수 있어서, 누끼가 남긴 부분 둘레(크기의 50%)만 본다
+  const bw = maxX - minX + 1;
+  const bh = maxY - minY + 1;
+  const rx0 = Math.max(0, Math.floor(minX - bw * 0.5));
+  const rx1 = Math.min(w - 1, Math.ceil(maxX + bw * 0.5));
+  const ry0 = Math.max(0, Math.floor(minY - bh * 0.5));
+  const ry1 = Math.min(h - 1, Math.ceil(maxY + bh * 0.5));
+  const ink = new Uint8Array(w * h);
+  for (let y = ry0; y <= ry1; y++) {
+    for (let x = rx0; x <= rx1; x++) {
+      const i = (y * w + x) * ic;
+      if (Math.min(iRes.data[i], iRes.data[i + 1], iRes.data[i + 2]) < INK) ink[y * w + x] = 1;
+    }
+  }
+  // 누끼가 남긴 픽셀은 반드시 포함
+  for (let p = 0; p < w * h; p++) if (alphaMask[p]) ink[p] = 1;
+  const hull = convexHullMask(ink, w, h);
+  let hCount = 0;
+  for (let p = 0; p < hull.length; p++) if (hull[p]) hCount++;
+  if (hCount === 0) return none();
+  const ratio = aCount / hCount;
+  const hullFraction = hCount / (w * h);
+  if (ratio >= minRatio) return none(ratio, hullFraction);
+
+  // 속이 비었다고 보고 껍질 안쪽을 불투명하게 (RGB는 누끼가 가진 원본 픽셀 그대로)
+  const full = await sharp(cutoutPng).ensureAlpha().raw().toBuffer();
+  const hullRes = await sharp(Buffer.from(hull.map((v) => (v ? 255 : 0))), { raw: { width: w, height: h, channels: 1 } })
+    .resize(W, H, { fit: 'fill', kernel: 'linear' })
+    .blur(0.8)
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  const hc = hullRes.info.channels;
+  const out = Buffer.from(full);
+  for (let p = 0; p < W * H; p++) {
+    if (hullRes.data[p * hc] > 128 && out[p * 4 + 3] < 255) out[p * 4 + 3] = 255;
+  }
+  const buffer = await sharp(out, { raw: { width: W, height: H, channels: 4 } }).png().toBuffer();
+  return { buffer, report: { applied: true, ratio, hullFraction } };
+}
