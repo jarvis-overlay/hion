@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState, useTransition } from 'react';
+import { useEffect, useRef, useState, useTransition, type ReactNode } from 'react';
 import { shrinkImageForUpload } from '@/lib/clientImage';
 import { sortMainRowsCutoutFirst } from '@/lib/mainMode';
 import {
@@ -60,6 +60,24 @@ function looksLikeImageUrl(url: string): boolean {
   } catch {
     return false;
   }
+}
+
+// 사람이 착용한 모습을 요청하는 말 (누끼·연출샷·추가 이미지는 사람·모델을 그리지 않아서 반영되지 않는다)
+const WEARING_WORDS = /(사람|모델|신고|신은|입고|입은|착용|한\s*명)/;
+const MAIN_MODE_LABEL = { cutout: '누끼', scene: '연출샷', both: '누끼 + 연출샷', use: '사용 장면' } as const;
+
+// 입력 화면의 한 단계(번호 + 제목 + 내용). small이면 단계 안의 작은 묶음.
+function StepBox({ n, title, hint, small, children }: { n: number | string; title: string; hint?: string; small?: boolean; children: ReactNode }) {
+  return (
+    <div className={`grid gap-2.5 rounded-lg border p-3 ${small ? 'border-paperLine bg-white' : 'border-paperLine bg-paper/50'}`}>
+      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+        <span className="shrink-0 w-5 h-5 rounded-full bg-ink text-white text-[11px] font-semibold inline-flex items-center justify-center">{n}</span>
+        <h4 className="text-sm font-semibold">{title}</h4>
+        {hint && <span className="text-[11px] text-inkSoft">{hint}</span>}
+      </div>
+      {children}
+    </div>
+  );
 }
 
 function UrlWarning({ url }: { url: string }) {
@@ -833,6 +851,16 @@ function ProjectEditor({
   const usePackageOnly = packageOnly && validPackages.length > 0;
   // 패키지 1개당 만들어지는 메인 장수
   const pkgMainPer = mainMode === 'both' ? 2 : 1;
+  const hasPhoto = batchFiles.length > 0 || !!batchUrl.trim();
+  // 이번에 만들 장수 (서버가 만드는 규칙과 같다: 패키지만 만들기면 색상별 메인·추가는 만들지 않는다)
+  const colorMainCount = usePackageOnly ? 0 : batchColorKeys.length * pkgMainPer;
+  const colorAddCount = usePackageOnly ? 0 : batchAdditionalTotal;
+  const pkgMainCount = validPackages.length * pkgMainPer;
+  const pkgAddCount = validPackages.reduce((s, p) => s + p.additional, 0);
+  const totalCount = colorMainCount + pkgMainCount + colorAddCount + pkgAddCount;
+  const noOutput = totalCount === 0;
+  // 대표 이미지가 누끼뿐이고 추가 이미지도 없으면 스타일 학습(쿠팡 인기상품 분석·참고 이미지 분석)은 쓸 데가 없다
+  const skipStyle = colorAddCount + pkgAddCount === 0 && mainMode === 'cutout';
   const setBatchCountFor = (key: string, value: number) =>
     setBatchCounts((prev) => ({
       ...prev,
@@ -932,8 +960,12 @@ function ProjectEditor({
     fd.set('mainPrompt', mainPrompt.trim());
     if (stagedMain) fd.set('mainStyle', 'staged');
     fd.set('mainMode', mainMode);
-    fd.set('customPrompt', customScenePrompt.trim());
-    referenceFiles.forEach((f) => fd.append('referenceImages', f));
+    if (skipStyle) {
+      fd.set('skipStyle', '1');
+    } else {
+      fd.set('customPrompt', customScenePrompt.trim());
+      referenceFiles.forEach((f) => fd.append('referenceImages', f));
+    }
     fd.set('packages', JSON.stringify(validPackages.map((p) => ({ items: p.items, additional: p.additional, template: p.template, flip: p.flip, badge: p.badge, badgeShape: p.badgeShape, badgeColor: p.badgeColor }))));
     if (usePackageOnly) fd.set('packageOnly', '1');
     fd.set('additionalCount', String(DEFAULT_ADDITIONAL));
@@ -949,13 +981,15 @@ function ProjectEditor({
         setError(res?.error ?? '요청이 실패했어요. 다시 시도해주세요.');
         return;
       }
-      setReferenceBrief(res.referenceBrief ?? null);
+      if (!skipStyle) setReferenceBrief(res.referenceBrief ?? null);
       setBatchResult(
         `메인 썸네일 ${res.mainOk}/${res.mainTotal}장` +
           (res.colorGroups > 1 ? ` (색상 ${res.colorGroups}개)` : '') +
           (res.packageTotal > 0 ? ` · 패키지 ${res.packageOk}/${res.packageTotal}개` : '') +
           ` · 추가 이미지 ${res.additionalOk}/${res.additionalTotal}장 생성 완료` +
-          (res.styleKind === 'reference'
+          (skipStyle
+            ? ''
+            : res.styleKind === 'reference'
             ? ` (참고 이미지 ${res.styleSourceCount}장을 분석한 스타일 적용)`
             : res.styleKind === 'learned'
             ? ` (쿠팡 인기상품 ${res.styleSourceCount}개 분석${
@@ -1216,39 +1250,16 @@ function ProjectEditor({
         </div>
       )}
 
-      <section className="card p-4 grid gap-3 border-2 border-accent/30">
+      <section className="card p-4 grid gap-4 border-2 border-accent/30">
         <div>
-          <h3 className="text-sm font-semibold">한 번에 만들기</h3>
+          <h3 className="text-sm font-semibold">썸네일 만들기</h3>
           <p className="text-[11px] text-inkSoft">
-            상품 사진(여러 장 가능)이나 URL을 넣으면 <strong>메인 썸네일은 쿠팡 규정대로 흰 배경</strong>으로,
-            <strong> 추가 이미지는 한국어 강조 문구가 들어간 연출 컷</strong>으로 한 번에 만들어요. 위에서
-            <strong>카테고리를 설정</strong>하면 쿠팡 인기상품을 분석해 학습한 스타일로, 안 하면 범용 기본
-            구성(스튜디오·디테일·연출 컷 등)으로 만들어요. 사진마다 <strong>색상을 태그</strong>하면 같은 색상끼리
-            묶여서, <strong>색상마다 메인 1장 + 추가 이미지</strong>가 따로 만들어져요(같은 색상 중 먼저 선택한
-            사진이 그 색상의 메인). 추가 이미지 개수는 아래에서 색상별로 정할 수 있어요. 문구는 AI가 만든
-            초안이니 사실과 다른 내용이 없는지 확인하세요.
+            ① 상품 사진을 올리고 → ② 만들 것을 고르고 → ③ 확인한 뒤 만들어요. 색상이 여러 개면 사진마다 색상을 적어 주세요(같은 색상끼리 묶여요).
+            문구는 AI가 만든 초안이니 사실과 다른 내용이 없는지 확인하세요.
           </p>
         </div>
 
-        <div className="grid gap-1 max-w-md">
-          <label className="text-[11px] font-semibold text-inkSoft">
-            쿠팡 검색어(카테고리) - 이 검색어의 인기상품을 분석해서 참고해요
-          </label>
-          <input
-            value={batchCategory}
-            onChange={(e) => setBatchCategory(e.target.value)}
-            placeholder="예: 남성 팬티, 휴대용 선풍기"
-            className={`border bg-white px-2 py-1.5 text-xs w-full ${
-              batchCategory.trim() ? 'border-paperLine' : 'border-warn'
-            }`}
-          />
-          {!batchCategory.trim() && (
-            <p className="text-[11px] text-warn">
-              비워두면 쿠팡 인기상품을 참고하지 않고 범용 기본 구성으로 만들어요(참고 이미지를 첨부하면 그 이미지로 만들어요).
-            </p>
-          )}
-        </div>
-
+        <StepBox n={1} title="상품 사진">
         {batchFiles.length === 0 ? (
           <button
             type="button"
@@ -1330,6 +1341,13 @@ function ProjectEditor({
           describe={(v) => [v.batchUrl, v.productNote].filter(Boolean).join(' / ') || '(빈 입력)'}
         />
 
+        <FormHistoryPicker
+          history={savedForm.history}
+          onRestore={savedForm.restore}
+          status={savedForm.status}
+          describe={(v) => [v.batchUrl, v.productNote].filter(Boolean).join(' / ') || '(빈 입력)'}
+        />
+
         <div className="grid gap-1.5 max-w-md">
           <input
             value={batchUrl}
@@ -1348,87 +1366,54 @@ function ProjectEditor({
             className="border border-paperLine bg-white px-2 py-1.5 text-xs w-full disabled:opacity-50"
           />
           {batchFiles.length <= 1 && <UrlWarning url={batchUrl} />}
+        </div>
+
           {(batchFiles.length > 0 || batchUrl.trim()) && (
-            <div className="grid gap-1.5 bg-paper rounded p-2.5">
-              <p className="text-[11px] font-semibold text-inkSoft">
-                색상별 추가 이미지 개수 (메인은 색상마다 1장, 추가는 0~{MAX_ADDITIONAL}장)
-              </p>
-              {batchColorKeys.map((key) => (
-                <div key={key || '__none__'} className="flex items-center gap-2 text-xs">
-                  <span className="flex-1 min-w-0 truncate">
-                    {key || (batchColorKeys.length > 1 ? '색상 미지정' : '추가 이미지')}
-                    {batchFiles.length > 0 && (
-                      <span className="text-inkSoft"> · 사진 {batchPhotoCount(key)}장</span>
-                    )}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setBatchCountFor(key, batchCountOf(key) - 1)}
-                    disabled={batchCountOf(key) <= 0}
-                    className="w-6 h-6 rounded border border-paperLine bg-white disabled:opacity-40"
-                    aria-label="개수 줄이기"
-                  >
-                    −
-                  </button>
-                  <input
-                    type="number"
-                    min={0}
-                    max={MAX_ADDITIONAL}
-                    value={batchCountOf(key)}
-                    onChange={(e) => setBatchCountFor(key, Number(e.target.value))}
-                    className="w-12 border border-paperLine bg-white px-1 py-0.5 text-center font-mono"
-                    aria-label={`${key || '추가 이미지'} 추가 이미지 개수`}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setBatchCountFor(key, batchCountOf(key) + 1)}
-                    disabled={batchCountOf(key) >= MAX_ADDITIONAL}
-                    className="w-6 h-6 rounded border border-paperLine bg-white disabled:opacity-40"
-                    aria-label="개수 늘리기"
-                  >
-                    +
-                  </button>
-                  <span className="text-inkSoft">장</span>
-                </div>
-              ))}
-              {batchAdditionalTotal + batchColorKeys.length + (mainMode === 'both' ? batchColorKeys.length + validPackages.length : 0) > 12 && (
-                <p className="text-[11px] text-warn">
-                  한 번에 12장을 넘으면 시간이 오래 걸려 일부가 만들어지지 않을 수 있어요. 색상을 나눠서 생성하는 걸
-                  권장해요.
-                </p>
-              )}
-            </div>
+            <label className="grid gap-1 text-[11px] font-semibold text-inkSoft">
+              상품 특징 메모 (AI가 꼭 지킬 내용 - 추가 이미지 전체에 적용{mainMode === 'use' ? ', 사용 장면 메인에도 반영돼요' : ''})
+              <textarea
+                value={productNote}
+                onChange={(e) => setProductNote(e.target.value)}
+                rows={2}
+                placeholder="예: 허벅지까지 올라오는 롱양말(니하이)이에요. 스타킹·타이츠·발목양말처럼 그리지 마세요."
+                className="border border-paperLine bg-white px-2 py-1.5 text-xs font-normal text-ink"
+              />
+            </label>
           )}
-          {(batchFiles.length > 0 || batchUrl.trim()) && (
+        </StepBox>
+
+        <StepBox n={2} title="무엇을 만들까" hint="필요한 것만 설정하면 돼요">
+          {!hasPhoto ? (
+            <p className="text-[11px] text-inkSoft">사진이나 URL을 먼저 넣으면 여기서 만들 것을 고를 수 있어요.</p>
+          ) : (
+            <>
+              <StepBox n="A" title="대표(메인) 이미지" hint={usePackageOnly ? '패키지 이미지만 만들기가 켜져 있어서 색상별 대표 이미지는 만들지 않아요' : `색상마다 ${mainMode === 'both' ? 2 : 1}장`} small>
+          {hasPhoto && (
             <div className="grid gap-1.5 text-[11px] text-inkSoft">
-              <span className="font-semibold">대표(메인) 이미지 종류</span>
               {(
                 [
-                  { value: 'cutout', label: '누끼 (흰 배경, 광고용 · 기본)', desc: '상품만 오려 순백 배경에 올려요. 쿠팡 광고 대표 이미지 규정에 맞아요.' },
-                  { value: 'scene', label: '연출샷 (일반 판매용)', desc: '상품은 원본 사진 그대로 두고, AI가 배경 장면만 새로 만들어요. 글자·배지는 넣지 않아요.' },
-                  { value: 'both', label: '둘 다', desc: `${usePackageOnly ? '패키지' : '색상'}마다 누끼 1장 + 연출샷 1장을 같이 만들어요.` },
-                  {
-                    value: 'use',
-                    label: '사용 장면 (일반 판매용)',
-                    desc: 'AI가 상품 사진을 참고해 사용 장면 전체(예: 욕실 선반 위 수납함 여러 개에 소품을 담아둔 모습)를 그려요. 상품이 원본과 달라질 수 있어 자동 검사하고, 다르면 원본 사진으로 대체해요. 패키지(세트)는 구성 수량대로 그려졌는지 개수까지 검사해요.',
-                  },
+                  { value: 'cutout', label: '누끼 (흰 배경)', desc: '상품만 오려 순백 배경에 올려요. 쿠팡 광고 대표 이미지 규정에 맞아요. (기본)' },
+                  { value: 'scene', label: '연출샷', desc: '상품은 원본 그대로 두고 배경 장면만 AI가 새로 만들어요. 일반 판매용이에요.' },
+                  { value: 'both', label: '누끼 + 연출샷', desc: `${usePackageOnly ? '패키지' : '색상'}마다 누끼 1장과 연출샷 1장을 같이 만들어요.` },
+                  { value: 'use', label: '사용 장면', desc: 'AI가 장면 설명대로 상품이 쓰이는 모습 전체를 그려요. 상품이 원본과 달라질 수 있어 자동 검사하고, 다르면 원본 사진으로 대체해요. 일반 판매용이에요.' },
                 ] as const
               ).map((o) => (
                 <label key={o.value} className="flex items-start gap-2">
-                  <input
-                    type="radio"
-                    name="mainMode"
-                    value={o.value}
-                    checked={mainMode === o.value}
-                    onChange={() => setMainMode(o.value)}
-                    className="mt-0.5"
-                  />
+                  <input type="radio" name="mainMode" value={o.value} checked={mainMode === o.value} onChange={() => setMainMode(o.value)} className="mt-0.5" />
                   <span>
                     <span className="font-semibold text-ink">{o.label}</span>
                     <span className="block">{o.desc}</span>
                   </span>
                 </label>
               ))}
+              {(mainMode === 'scene' || mainMode === 'both' || mainMode === 'use') && (
+                <span className="block text-red-600 font-semibold">
+                  ⚠ 연출샷·사용 장면은 쿠팡 광고 대표 이미지로 쓰면 반려될 수 있어요. 광고에는 &quot;누끼&quot;를 쓰세요.
+                </span>
+              )}
+              <details className="text-[11px]">
+                <summary className="cursor-pointer text-accent font-semibold">선택한 종류의 주의사항·자세한 설명</summary>
+                <div className="grid gap-1.5 mt-1.5">
               {(mainMode === 'scene' || mainMode === 'both') && (
                 <span className="block">연출샷은 {usePackageOnly ? '패키지' : '색상'}당 AI 이미지 1장이 더 들어요.</span>
               )}
@@ -1477,8 +1462,11 @@ function ProjectEditor({
               {mainMode === 'scene' && stagedMain && (
                 <span className="block text-warn">연출샷만 만들면 아래 &quot;연출컷 유지&quot;는 적용되지 않아요 (누끼 메인에만 적용돼요).</span>
               )}
+                </div>
+              </details>
             </div>
           )}
+
           {(batchFiles.length > 0 || batchUrl.trim()) && (
             <label className="flex items-start gap-2 text-[11px] font-semibold text-inkSoft">
               <input type="checkbox" checked={stagedMain} onChange={(e) => setStagedMain(e.target.checked)} className="mt-0.5" />
@@ -1491,7 +1479,9 @@ function ProjectEditor({
               </span>
             </label>
           )}
-          {(batchFiles.length > 0 || batchUrl.trim()) && (
+
+          {hasPhoto && (
+            <div className="grid gap-1.5">
             <label className="grid gap-1 text-[11px] font-semibold text-inkSoft">
               {mainMode === 'cutout'
                 ? '메인 썸네일 프롬프트 (선택 - 메인 썸네일 전체에 적용. 메인은 쿠팡 규정상 흰 배경이라 배경을 바꾸는 요청은 피하세요)'
@@ -1512,97 +1502,17 @@ function ProjectEditor({
                 className="border border-paperLine bg-white px-2 py-1.5 text-xs font-normal text-ink"
               />
             </label>
-          )}
-          {(batchFiles.length > 0 || batchUrl.trim()) && (
-            <label className="grid gap-1 text-[11px] font-semibold text-inkSoft">
-              상품 특징 메모 (AI가 꼭 지킬 내용 - 추가 이미지 전체에 적용{mainMode === 'use' ? ', 사용 장면 메인에도 반영돼요' : ''})
-              <textarea
-                value={productNote}
-                onChange={(e) => setProductNote(e.target.value)}
-                rows={2}
-                placeholder="예: 허벅지까지 올라오는 롱양말(니하이)이에요. 스타킹·타이츠·발목양말처럼 그리지 마세요."
-                className="border border-paperLine bg-white px-2 py-1.5 text-xs font-normal text-ink"
-              />
-            </label>
-          )}
-          {(batchFiles.length > 0 || batchUrl.trim()) && (
-            <div className="grid gap-2 bg-paper rounded p-2.5">
-              <p className="text-[11px] font-semibold text-inkSoft">
-                참고 이미지 · 원하는 분위기 (선택 - 추가 이미지를 이런 느낌으로 만들고 싶을 때)
-              </p>
-              <div className="flex flex-wrap items-center gap-2">
-                {referencePreviews.map((src, i) => (
-                  <div key={i} className="relative">
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img src={src} alt={`참고 이미지 ${i + 1}`} className="w-16 h-16 object-cover rounded border border-paperLine" />
-                    <button
-                      type="button"
-                      onClick={() => handleReferenceRemove(i)}
-                      aria-label={`참고 이미지 ${i + 1} 삭제`}
-                      className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-ink text-white text-[11px] leading-none"
-                    >
-                      ×
-                    </button>
-                  </div>
-                ))}
-                {referenceFiles.length < MAX_REFERENCE_IMAGES && (
-                  <button
-                    type="button"
-                    onClick={() => referenceInputRef.current?.click()}
-                    className="w-16 h-16 rounded border border-dashed border-paperLine bg-white text-[11px] text-inkSoft hover:bg-paperLine/40 px-1"
-                  >
-                    + 참고 이미지
-                  </button>
-                )}
-                <span className="text-[11px] text-inkSoft">{referenceFiles.length}/{MAX_REFERENCE_IMAGES}장</span>
-              </div>
-              <input
-                ref={referenceInputRef}
-                type="file"
-                accept="image/*"
-                multiple
-                className="hidden"
-                onChange={async (e) => {
-                  const raws = Array.from(e.target.files || []);
-                  e.target.value = '';
-                  if (raws.length === 0) return;
-                  const room = MAX_REFERENCE_IMAGES - referenceFiles.length;
-                  const picked = raws.slice(0, Math.max(0, room));
-                  if (raws.length > picked.length) setError(`참고 이미지는 최대 ${MAX_REFERENCE_IMAGES}장까지예요. 넘는 사진은 뺐어요.`);
-                  try {
-                    const shrunk = await Promise.all(picked.map((r) => shrinkImageForUpload(r)));
-                    setReferenceFiles((prev) => [...prev, ...shrunk].slice(0, MAX_REFERENCE_IMAGES));
-                    setReferencePreviews((prev) => [...prev, ...shrunk.map((f) => URL.createObjectURL(f))].slice(0, MAX_REFERENCE_IMAGES));
-                    setReferenceBrief(null);
-                  } catch {
-                    setError('참고 이미지를 읽지 못했어요. 다른 이미지로 다시 시도해주세요.');
-                  }
-                }}
-              />
-              <label className="grid gap-1 text-[11px] font-semibold text-inkSoft">
-                원하는 분위기 / 장면 프롬프트
-                <textarea
-                  value={customScenePrompt}
-                  onChange={(e) => setCustomScenePrompt(e.target.value)}
-                  rows={2}
-                  placeholder="예: 따뜻한 우드톤 거실, 아침 햇살이 드는 포근한 느낌 / (참고 이미지 없이 쓰면 이 장면 하나로 추가 이미지를 전부 만들어요)"
-                  className="border border-paperLine bg-white px-2 py-1.5 text-xs font-normal text-ink"
-                />
-              </label>
-              <p className="text-[11px] text-inkSoft leading-relaxed">
-                {referenceFiles.length > 0
-                  ? '참고 이미지의 배경·소품·조명·컷 구성을 분석해서 그 분위기로 추가 이미지를 만들어요(문구를 적으면 같이 반영). 참고 이미지를 쓰면 위 카테고리 인기상품 학습은 건너뛰어요. 내 상품은 원본 사진 그대로 쓰고, 참고 이미지 속 상품·로고는 따라 하지 않아요. 메인 썸네일은 쿠팡 규정대로 흰 배경이라 영향이 없어요.'
-                  : '참고 이미지를 넣으면 그 분위기로, 안 넣고 문구만 적으면 그 장면 하나로 추가 이미지를 만들어요. 둘 다 비우면 카테고리 인기상품 스타일(또는 기본 구성)로 만들어요.'}
-              </p>
-              {referenceBrief && (
-                <p className="text-[11px] text-profit">
-                  참고 이미지 스타일 적용됨 · {referenceBrief.summary}
-                  <br />
-                  추가 이미지 &quot;더 만들기&quot;도 이 스타일로 만들어요.
+              {mainMode !== 'use' && WEARING_WORDS.test(mainPrompt) && (
+                <p className="text-[11px] text-warn bg-warnBg px-2 py-1.5">
+                  ⚠ 누끼·연출샷은 상품 사진을 그대로 쓰고 사람·모델은 그리지 않도록 되어 있어서, &quot;사람이 신고 있는 모습&quot; 같은 요청은 반영되지 않아요.
+                  그런 모습이 필요하면 위에서 &quot;사용 장면&quot;을 고르고 이 칸(장면 설명)에 적으세요. 다만 상품이 원본과 달라질 수 있어 자동 검사에서 실패할 수 있어요.
                 </p>
               )}
             </div>
           )}
+              </StepBox>
+
+              <StepBox n="B" title="세트(패키지)" hint="여러 색상·수량을 묶어 파는 상품이면 추가하세요 (선택)" small>
           {batchFiles.length > 0 && (
             <div className="grid gap-2 bg-paper rounded p-2.5">
               <p className="text-[11px] font-semibold text-inkSoft">
@@ -1833,16 +1743,201 @@ function ProjectEditor({
               )}
             </div>
           )}
+              </StepBox>
+
+              <StepBox n="C" title="추가 이미지 (상세 컷)" hint={usePackageOnly ? '패키지 이미지만 만들기가 켜져 있어서 색상별 추가 이미지는 만들지 않아요' : '0장이면 만들지 않아요'} small>
+          {(batchFiles.length > 0 || batchUrl.trim()) && (
+            <div className="grid gap-1.5 bg-paper rounded p-2.5">
+              <p className="text-[11px] font-semibold text-inkSoft">
+                색상별 추가 이미지 개수 (메인은 색상마다 1장, 추가는 0~{MAX_ADDITIONAL}장)
+              </p>
+              {batchColorKeys.map((key) => (
+                <div key={key || '__none__'} className="flex items-center gap-2 text-xs">
+                  <span className="flex-1 min-w-0 truncate">
+                    {key || (batchColorKeys.length > 1 ? '색상 미지정' : '추가 이미지')}
+                    {batchFiles.length > 0 && (
+                      <span className="text-inkSoft"> · 사진 {batchPhotoCount(key)}장</span>
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setBatchCountFor(key, batchCountOf(key) - 1)}
+                    disabled={batchCountOf(key) <= 0}
+                    className="w-6 h-6 rounded border border-paperLine bg-white disabled:opacity-40"
+                    aria-label="개수 줄이기"
+                  >
+                    −
+                  </button>
+                  <input
+                    type="number"
+                    min={0}
+                    max={MAX_ADDITIONAL}
+                    value={batchCountOf(key)}
+                    onChange={(e) => setBatchCountFor(key, Number(e.target.value))}
+                    className="w-12 border border-paperLine bg-white px-1 py-0.5 text-center font-mono"
+                    aria-label={`${key || '추가 이미지'} 추가 이미지 개수`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setBatchCountFor(key, batchCountOf(key) + 1)}
+                    disabled={batchCountOf(key) >= MAX_ADDITIONAL}
+                    className="w-6 h-6 rounded border border-paperLine bg-white disabled:opacity-40"
+                    aria-label="개수 늘리기"
+                  >
+                    +
+                  </button>
+                  <span className="text-inkSoft">장</span>
+                </div>
+              ))}
+              {batchAdditionalTotal + batchColorKeys.length + (mainMode === 'both' ? batchColorKeys.length + validPackages.length : 0) > 12 && (
+                <p className="text-[11px] text-warn">
+                  한 번에 12장을 넘으면 시간이 오래 걸려 일부가 만들어지지 않을 수 있어요. 색상을 나눠서 생성하는 걸
+                  권장해요.
+                </p>
+              )}
+            </div>
+          )}
+                {colorAddCount + pkgAddCount > 0 ? (
+                  <>
+        <div className="grid gap-1 max-w-md">
+          <label className="text-[11px] font-semibold text-inkSoft">
+            쿠팡 검색어(카테고리) - 이 검색어의 인기상품을 분석해서 참고해요
+          </label>
+          <input
+            value={batchCategory}
+            onChange={(e) => setBatchCategory(e.target.value)}
+            placeholder="예: 남성 팬티, 휴대용 선풍기"
+            className={`border bg-white px-2 py-1.5 text-xs w-full ${
+              batchCategory.trim() ? 'border-paperLine' : 'border-warn'
+            }`}
+          />
+          {!batchCategory.trim() && (
+            <p className="text-[11px] text-warn">
+              비워두면 쿠팡 인기상품을 참고하지 않고 범용 기본 구성으로 만들어요(참고 이미지를 첨부하면 그 이미지로 만들어요).
+            </p>
+          )}
+        </div>
+          {(batchFiles.length > 0 || batchUrl.trim()) && (
+            <div className="grid gap-2 bg-paper rounded p-2.5">
+              <p className="text-[11px] font-semibold text-inkSoft">
+                참고 이미지 · 원하는 분위기 (선택 - 추가 이미지를 이런 느낌으로 만들고 싶을 때)
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                {referencePreviews.map((src, i) => (
+                  <div key={i} className="relative">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={src} alt={`참고 이미지 ${i + 1}`} className="w-16 h-16 object-cover rounded border border-paperLine" />
+                    <button
+                      type="button"
+                      onClick={() => handleReferenceRemove(i)}
+                      aria-label={`참고 이미지 ${i + 1} 삭제`}
+                      className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-ink text-white text-[11px] leading-none"
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
+                {referenceFiles.length < MAX_REFERENCE_IMAGES && (
+                  <button
+                    type="button"
+                    onClick={() => referenceInputRef.current?.click()}
+                    className="w-16 h-16 rounded border border-dashed border-paperLine bg-white text-[11px] text-inkSoft hover:bg-paperLine/40 px-1"
+                  >
+                    + 참고 이미지
+                  </button>
+                )}
+                <span className="text-[11px] text-inkSoft">{referenceFiles.length}/{MAX_REFERENCE_IMAGES}장</span>
+              </div>
+              <input
+                ref={referenceInputRef}
+                type="file"
+                accept="image/*"
+                multiple
+                className="hidden"
+                onChange={async (e) => {
+                  const raws = Array.from(e.target.files || []);
+                  e.target.value = '';
+                  if (raws.length === 0) return;
+                  const room = MAX_REFERENCE_IMAGES - referenceFiles.length;
+                  const picked = raws.slice(0, Math.max(0, room));
+                  if (raws.length > picked.length) setError(`참고 이미지는 최대 ${MAX_REFERENCE_IMAGES}장까지예요. 넘는 사진은 뺐어요.`);
+                  try {
+                    const shrunk = await Promise.all(picked.map((r) => shrinkImageForUpload(r)));
+                    setReferenceFiles((prev) => [...prev, ...shrunk].slice(0, MAX_REFERENCE_IMAGES));
+                    setReferencePreviews((prev) => [...prev, ...shrunk.map((f) => URL.createObjectURL(f))].slice(0, MAX_REFERENCE_IMAGES));
+                    setReferenceBrief(null);
+                  } catch {
+                    setError('참고 이미지를 읽지 못했어요. 다른 이미지로 다시 시도해주세요.');
+                  }
+                }}
+              />
+              <label className="grid gap-1 text-[11px] font-semibold text-inkSoft">
+                원하는 분위기 / 장면 프롬프트
+                <textarea
+                  value={customScenePrompt}
+                  onChange={(e) => setCustomScenePrompt(e.target.value)}
+                  rows={2}
+                  placeholder="예: 따뜻한 우드톤 거실, 아침 햇살이 드는 포근한 느낌 / (참고 이미지 없이 쓰면 이 장면 하나로 추가 이미지를 전부 만들어요)"
+                  className="border border-paperLine bg-white px-2 py-1.5 text-xs font-normal text-ink"
+                />
+              </label>
+              {WEARING_WORDS.test(customScenePrompt) && (
+                <p className="text-[11px] text-warn bg-warnBg px-2 py-1.5">
+                  ⚠ 추가 이미지에는 사람·모델을 그리지 않도록 되어 있어서, &quot;사람이 신고 있는 모습&quot; 같은 요청은 반영되지 않아요. 상품만, 또는 소품과 함께 있는 장면으로 만들어져요.
+                </p>
+              )}
+              <p className="text-[11px] text-inkSoft leading-relaxed">
+                {referenceFiles.length > 0
+                  ? '참고 이미지의 배경·소품·조명·컷 구성을 분석해서 그 분위기로 추가 이미지를 만들어요(문구를 적으면 같이 반영). 참고 이미지를 쓰면 위 카테고리 인기상품 학습은 건너뛰어요. 내 상품은 원본 사진 그대로 쓰고, 참고 이미지 속 상품·로고는 따라 하지 않아요. 메인 썸네일은 쿠팡 규정대로 흰 배경이라 영향이 없어요.'
+                  : '참고 이미지를 넣으면 그 분위기로, 안 넣고 문구만 적으면 그 장면 하나로 추가 이미지를 만들어요. 둘 다 비우면 카테고리 인기상품 스타일(또는 기본 구성)로 만들어요.'}
+              </p>
+              {referenceBrief && (
+                <p className="text-[11px] text-profit">
+                  참고 이미지 스타일 적용됨 · {referenceBrief.summary}
+                  <br />
+                  추가 이미지 &quot;더 만들기&quot;도 이 스타일로 만들어요.
+                </p>
+              )}
+            </div>
+          )}
+                  </>
+                ) : (
+                  <p className="text-[11px] text-inkSoft">
+                    추가 이미지가 0장이라 만들지 않아요. 상세 컷이 필요하면 위에서 장수를 올리세요 (카테고리·참고 이미지·장면 프롬프트 칸이 나타나요).
+                  </p>
+                )}
+              </StepBox>
+            </>
+          )}
+        </StepBox>
+
+        <StepBox n={3} title="확인하고 만들기">
+          <div className="grid gap-1 text-xs">
+            {noOutput ? (
+              <p className="text-warn">만들 이미지가 없어요. 위 2단계에서 대표 이미지나 추가 이미지를 골라주세요.</p>
+            ) : (
+              <>
+                <p className="font-semibold">이렇게 만들어요 (총 {totalCount}장)</p>
+                <ul className="list-disc pl-5 text-inkSoft grid gap-0.5">
+                  {colorMainCount > 0 && <li>대표 이미지 {colorMainCount}장 ({batchColorKeys.length}개 색상 · {MAIN_MODE_LABEL[mainMode]})</li>}
+                  {pkgMainCount > 0 && <li>세트 대표 이미지 {pkgMainCount}장 (패키지 {validPackages.length}개)</li>}
+                  {colorAddCount > 0 && <li>추가 이미지 {colorAddCount}장 (색상별)</li>}
+                  {pkgAddCount > 0 && <li>세트 추가 이미지 {pkgAddCount}장</li>}
+                </ul>
+              </>
+            )}
+            {totalCount > 12 && (
+              <p className="text-[11px] text-warn">
+                한 번에 12장을 넘으면 시간이 오래 걸려 일부가 만들어지지 않을 수 있어요. 색상을 나눠서 만드는 걸 권장해요.
+              </p>
+            )}
+          </div>
           <button
             onClick={handleBatchGenerate}
-            disabled={(isPending && busyId === 'batch') || (batchFiles.length === 0 && !batchUrl.trim())}
-            className="btn-primary px-4 py-1.5 text-xs font-semibold disabled:opacity-50 justify-self-start"
+            disabled={(isPending && busyId === 'batch') || !hasPhoto || noOutput}
+            className="btn-primary px-4 py-2 text-sm font-semibold disabled:opacity-50 justify-self-start"
           >
-            {isPending && busyId === 'batch'
-              ? '생성 중... (시간이 좀 걸려요)'
-              : usePackageOnly
-                ? `패키지 ${validPackages.length}개 (메인 ${validPackages.length * pkgMainPer}장 + 추가 ${validPackages.reduce((s, p) => s + p.additional, 0)}장) 한 번에 생성`
-                : `메인 ${batchColorKeys.length * (mainMode === 'both' ? 2 : 1)}장 + 추가 ${batchAdditionalTotal}장${validPackages.length > 0 ? ` + 패키지 ${validPackages.length}개 (메인 ${validPackages.length * pkgMainPer}장 + 추가 ${validPackages.reduce((s, p) => s + p.additional, 0)}장)` : ''} 한 번에 생성`}
+            {isPending && busyId === 'batch' ? '생성 중... (시간이 좀 걸려요)' : `이대로 만들기 (총 ${totalCount}장)`}
           </button>
           {batchResult && <p className="text-[11px] text-accent">{batchResult}</p>}
           {batchNotes.map((n, i) => (
@@ -1916,7 +2011,7 @@ function ProjectEditor({
               </div>
             </div>
           )}
-        </div>
+        </StepBox>
       </section>
 
       {downloadables.length > 0 && (

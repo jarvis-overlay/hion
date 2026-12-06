@@ -1014,7 +1014,9 @@ export async function generateThumbnailBatch(
   let styleSourceCount = 0;
   let styleAnalysis: StyleAnalysisInfo | null = null;
   let referenceBrief: StyleBrief | null = null;
-  if (referenceFiles.length > 0) {
+  // 화면이 알려 준다: 대표 이미지가 누끼뿐이고 추가 이미지도 없으면 스타일(인기상품·참고 이미지 분석)은 쓸 데가 없어서 건너뛴다(AI 호출·시간 절약)
+  const skipStyle = formData.get('skipStyle') === '1';
+  if (referenceFiles.length > 0 && !skipStyle) {
     try {
       const images = await Promise.all(
         referenceFiles.map(async (f) => ({ buffer: Buffer.from(await f.arrayBuffer()), mimeType: f.type || 'image/jpeg' }))
@@ -1033,6 +1035,8 @@ export async function generateThumbnailBatch(
     styleKind = 'reference';
     styleSourceCount = referenceFiles.length;
     styleAnalysis = referenceBrief.analysis ?? null;
+  } else if (skipStyle) {
+    // 스타일 없이 진행 (안내 문구도 만들지 않는다)
   } else if (category) {
     try {
       const learned = await getOrLearnBrief(supabase, category);
