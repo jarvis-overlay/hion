@@ -548,6 +548,8 @@ async function runUseMainGeneration(
         productNote: spec.productNote || null,
         facts: spec.facts,
         deadlineAt,
+        // 패키지(세트) 사용 장면이면 그려진 상품 개수를 구성 수량과 맞춘다 (못 맞추면 원본 대체 없이 오류)
+        packageUnits: spec.packageUnits,
       });
     } catch (e: any) {
       const m = String(e?.message || e);
@@ -998,7 +1000,7 @@ export async function generateThumbnailBatch(
   const mainMode = parseMainMode(formData.get('mainMode'));
   const makeCutoutMain = wantsCutoutMain(mainMode);
   const makeSceneMain = wantsSceneMain(mainMode);
-  // 사용 장면(일반 판매용): AI가 장면 전체를 그림. 단독 선택만 가능, 패키지(세트)에는 쓰지 않는다.
+  // 사용 장면(일반 판매용): AI가 장면 전체를 그림. 단독 선택만 가능. 패키지(세트)는 구성 수량대로 합성한 사진을 원본으로 쓰고 그려진 개수까지 검사한다.
   const makeUseMain = wantsUseMain(mainMode);
   // 연출샷만 만들 때는 연출컷 유지(staged)를 쓸 일이 없다 (누끼 행에만 적용)
   const stagedMain = stagedRequested && makeCutoutMain;
@@ -1006,10 +1008,6 @@ export async function generateThumbnailBatch(
   const parsedPackages = parsePackages(String(formData.get('packages') || '[]'));
   const packages = parsedPackages.packages;
   const packageOnly = formData.get('packageOnly') === '1' && packages.length > 0;
-  // 패키지만 만들면서 사용 장면이면 만들 메인이 하나도 없다 - 비싼 작업(스타일 학습 등)을 하기 전에 막는다
-  if (makeUseMain && packageOnly) {
-    return { error: '사용 장면은 패키지(세트)에는 쓸 수 없어요. 패키지는 누끼 또는 연출샷으로 만들어주세요.' };
-  }
   notes.push(...parsedPackages.warnings);
   let brief: StyleBrief = DEFAULT_STYLE_BRIEF;
   let styleKind: 'reference' | 'learned' | 'default' = 'default';
@@ -1199,13 +1197,12 @@ export async function generateThumbnailBatch(
   if (makeUseMain && stagedRequested) {
     notes.push('사용 장면만 만들어서 "패션 연출컷 유지" 설정은 적용하지 않았어요 (누끼 메인에만 적용돼요).');
   }
-  if (makeUseMain && packages.length > 0 && !packageOnly) {
-    notes.push('패키지 메인은 만들지 않았어요 (사용 장면은 패키지(세트)에 쓸 수 없어요). 패키지 추가 이미지는 평소처럼 만들어요.');
-  }
 
   // 4-2) 패키지 메인: 색상별 사진을 누끼로 따서 정확한 수량만큼 한 장에 배치 (패키지 2개씩 동시에)
   let packageSceneSkipped = 0;
-  const packageResults = await mapLimit(packages, 2, async (p) => {
+  let packageUseSkipped = 0;
+  // 사용 장면은 패키지 하나가 후보 2장을 동시에 만들어 패키지끼리는 1개씩 순서대로 처리한다
+  const packageResults = await mapLimit(packages, makeUseMain ? 1 : 2, async (p) => {
     // 색상 이름은 올린 사진의 라벨 표기로 통일한다 (공백/대소문자만 다른 입력도 같은 색으로 봄)
     const resolved = p.items.map((it) => ({ color: allGroups.find(([l]) => l && sameColor(l, it.color))?.[0] ?? it.color, qty: it.qty }));
     // 수량 배지는 사용자가 직접 켠 경우에만 (쿠팡 광고 이미지 가이드: 배지는 냉동식품만 허용, 그 외는 위반)
@@ -1288,6 +1285,35 @@ export async function generateThumbnailBatch(
           }
         }
       }
+      // 패키지 사용 장면: 구성 수량대로 합성한 사진(composite)을 원본으로 AI가 장면 전체를 그린다.
+      // 그려진 상품 개수가 구성 수량과 다르면 원본 대체 없이 실패 처리한다. 실패해도 합성본은 돌려줘서 패키지 추가 이미지는 계속 만들어진다.
+      if (makeUseMain) {
+        const units = items.reduce((s, it) => s + it.quantity, 0);
+        if (Date.now() - startedAt > USE_START_DEADLINE_MS) {
+          packageUseSkipped++;
+        } else if (units < 2) {
+          notes.push(`"${label}"는 상품이 1개라서 패키지 사용 장면은 만들지 않았어요 (일반 사용 장면을 쓰세요).`);
+        } else if (units > 20) {
+          notes.push(`⚠ 패키지 사용 장면 실패 ("${label}"): 상품이 ${units}개로 너무 많아 개수를 정확히 그릴 수 없어요. 20개 이하 구성으로 만들어주세요.`);
+        } else {
+          const useDelErr = await deleteMainRowsByLabel(supabase, projectId, packageLabelBadgeVariants(label), 'use');
+          if (useDelErr) {
+            notes.push(`⚠ 패키지 사용 장면 실패 ("${label}"): 기존 사용 장면을 정리하지 못했어요 (${useDelErr}). 같은 구성이 두 장 생기지 않도록 새로 만들지 않았어요.`);
+          } else {
+            const packageUseSpec: UseMainSpec = { ...useSpecForBatch, packageUnits: units };
+            const ur = await insertAndGenerateUseMain(
+              supabase,
+              projectId,
+              { buffer: composite, mimeType: 'image/jpeg' },
+              packageUseSpec,
+              label,
+              null,
+              startedAt + USE_RETRY_DEADLINE_MS
+            );
+            if ('error' in ur) notes.push(`⚠ 패키지 사용 장면 실패 ("${label}", 원본·누끼로 대신 만들지 않았어요): ${ur.error} - 실패한 카드의 '다시 생성'을 눌러주세요.`);
+          }
+        }
+      }
       return { label, p, composite };
     } catch (e: any) {
       return { label, p, error: e?.message || String(e) };
@@ -1295,6 +1321,9 @@ export async function generateThumbnailBatch(
   });
   const packagesOk = packageResults.filter((r): r is typeof r & { composite: Buffer } => 'composite' in r);
   for (const r of packageResults) if ('error' in r) notes.push(`"${r.label}" 생성 실패: ${r.error}`);
+  if (packageUseSkipped > 0) {
+    notes.push(`시간 제한으로 패키지 사용 장면을 건너뛰었어요 (${packageUseSkipped}개 패키지, 패키지가 많으면 나눠서 만들어 주세요)`);
+  }
   if (packageSceneSkipped > 0) {
     notes.push(`시간 제한으로 패키지 연출샷을 건너뛰었어요 (${packageSceneSkipped}개 패키지, 패키지가 많으면 나눠서 만들어 주세요)`);
   }
@@ -1492,12 +1521,12 @@ export async function generateMoreAdditionalImages(
   return { success: true, ok, total: jobs.length };
 }
 
-// 같은 라벨(패키지 구성)의 메인 행 중 연출샷(scene=true) 또는 누끼류(scene=false)만 지운다 (사용 장면 행은 어느 쪽도 지우지 않는다). 실패하면 오류 문구를 돌려준다.
+// 같은 라벨(패키지 구성)의 메인 행 중 지정한 종류(연출샷 true=scene, 누끼류 false=cutout, 'use'=사용 장면)만 지운다. 실패하면 오류 문구를 돌려준다.
 async function deleteMainRowsByLabel(
   supabase: ReturnType<typeof createClient>,
   projectId: string,
   label: string | string[], // 여러 라벨이면 그중 하나라도 일치하는 행 (연출샷의 ' 배지' 유무 변형)
-  scene: boolean
+  kind: boolean | 'use'
 ): Promise<string | null> {
   const { data, error } = await supabase
     .from('thumbnail_images')
@@ -1506,7 +1535,8 @@ async function deleteMainRowsByLabel(
     .eq('kind', 'main')
     .in('color_label', Array.isArray(label) ? label : [label]);
   if (error) return error.message;
-  const ids = (data || []).filter((r: any) => mainRowKind(r.style_spec) === (scene ? 'scene' : 'cutout')).map((r: any) => r.id as string);
+  const want = kind === 'use' ? 'use' : kind ? 'scene' : 'cutout';
+  const ids = (data || []).filter((r: any) => mainRowKind(r.style_spec) === want).map((r: any) => r.id as string);
   if (ids.length === 0) return null;
   const { error: delErr } = await supabase.from('thumbnail_images').delete().in('id', ids);
   return delErr ? delErr.message : null;
@@ -1835,6 +1865,9 @@ export async function editThumbnailImage(
     if (!img.input_image_url) return { error: '원본 사진이 없어서 사용 장면을 수정할 수 없어요. 이미지를 삭제하고 다시 만들어주세요.' };
     const useSpec = readUseMainSpec(img.style_spec);
     if (!useSpec) return { error: '사용 장면 설정을 읽지 못했어요. 이미지를 삭제하고 다시 만들어주세요.' };
+    if (useSpec.packageUnits) {
+      return { error: `패키지(세트) 사용 장면은 말로 수정하면 상품 개수(${useSpec.packageUnits}개)가 틀어질 수 있어서 수정할 수 없어요. '다시 생성'(요청 입력 가능)을 눌러주세요.` };
+    }
     if (prompt.length > USE_EDIT_MAX_CHARS) {
       return { error: `수정 요청은 ${USE_EDIT_MAX_CHARS}자까지 적을 수 있어요 (지금 ${prompt.length}자). 줄여서 다시 적어주세요.` };
     }

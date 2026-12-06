@@ -179,6 +179,42 @@ JSON 객체로만 답하세요:
   }
 }
 
+// 패키지(세트) 사용 장면용: 결과 그림에 판매 상품이 몇 개 그려졌는지 "블라인드"로 센다 (기대 개수를 알려주지 않는다).
+// original은 판매 구성을 정확한 수량대로 담은 합성 사진. 세지 못하면(호출 실패·해석 실패) null.
+export async function countSaleUnits(original: { buffer: Buffer; mimeType: string }, generated: Buffer): Promise<number | null> {
+  try {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) return null;
+    const prompt = `두 장의 사진입니다. 첫 번째는 판매하는 상품 구성(같은 상품 여러 개를 흰 배경에 놓은 사진)이고, 두 번째는 AI가 만든 사용 장면 그림입니다.
+두 번째 사진에서 **첫 번째 사진에 있는 판매 상품과 같은 모양의 물건이 모두 몇 개** 보이는지 세어주세요. 선반·바구니·화장품·수건 같은 소품은 세지 마세요. 일부가 가려져도 한 개로 세고, 첫 번째 사진의 개수에 맞추려 하지 말고 두 번째 사진만 보고 세세요.
+JSON 객체로만 답하세요: {"count":0,"note":"어디에 몇 개 있는지 한 줄"}`;
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${VISION_MODEL}:generateContent?key=${apiKey}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(45_000),
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              { text: prompt },
+              { inlineData: { mimeType: original.mimeType, data: original.buffer.toString('base64') } },
+              { inlineData: { mimeType: 'image/jpeg', data: generated.toString('base64') } },
+            ],
+          },
+        ],
+      }),
+    });
+    const json = await res.json();
+    if (!res.ok) throw new Error(json?.error?.message || `HTTP ${res.status}`);
+    const text: string = (json.candidates?.[0]?.content?.parts || []).map((p: any) => p.text || '').join('');
+    const n = Number(parseJsonObject(text)?.count);
+    return Number.isInteger(n) && n >= 0 && n <= 50 ? n : null;
+  } catch (e: any) {
+    console.error('[outputVerifier] 상품 개수 세기 실패:', e?.message || e);
+    return null;
+  }
+}
+
 // 틀린 점을 다음 생성 지시에 박아 넣는 문장
 export function buildFixNote(verdict: MatchVerdict): string {
   const pm = verdict.partMismatches || [];

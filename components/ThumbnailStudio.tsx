@@ -489,8 +489,8 @@ function ImageCard({
         </>
       ) : isUseMain ? (
         <>
-          <p className="text-[11px] font-semibold text-inkSoft">사용 장면 · 일반 판매용</p>
-          <p className="text-[10px] text-red-600 text-center px-1 max-w-[16rem]">광고 대표 이미지로 쓰면 반려 위험 · 상품이 원본과 다를 수 있어요</p>
+          <p className="text-[11px] font-semibold text-inkSoft">{img.style_spec?.packageUnits ? `패키지 사용 장면 (${img.style_spec.packageUnits}개) · 일반 판매용` : '사용 장면 · 일반 판매용'}</p>
+          <p className="text-[10px] text-red-600 text-center px-1 max-w-[16rem]">광고 대표 이미지로 쓰면 반려 위험 · 상품이 원본과 다를 수 있어요{img.style_spec?.packageUnits ? ' · 상품 개수를 꼭 세어보세요' : ''}</p>
         </>
       ) : img.style_spec?.shot ? (
         <p className="text-[11px] text-inkSoft text-center px-1 max-w-[16rem]">
@@ -637,6 +637,11 @@ function ImageCard({
               >
                 {busy ? '다시 만드는 중...' : '원본 기준으로 다시 만들기'}
               </button>
+              {img.style_spec?.packageUnits > 0 && (
+                <p className="text-[10px] text-red-600 font-semibold">
+                  패키지 사용 장면은 말로 수정하면 상품 개수({img.style_spec.packageUnits}개)가 틀어질 수 있어서 수정이 막혀 있어요. 위 버튼(또는 다시 생성)으로 처음부터 다시 만들어주세요.
+                </p>
+              )}
             </>
           )}
           {editError && <p className="text-[10px] text-warn">{editError}</p>}
@@ -736,7 +741,7 @@ function ProjectEditor({
   // 패션의류·잡화: 쿠팡이 연출컷(원본 배경)을 허용하는 카테고리라 메인을 흰 배경으로 바꾸지 않고 원본 사진을 상품 중심으로 잘라 만든다
   const [stagedMain, setStagedMain] = useState(false);
   // 대표 이미지 종류: 누끼(흰 배경, 광고용, 기본) / 연출샷(일반 판매용, AI가 배경만 만들고 상품은 원본 그대로) / 둘 다
-  // 사용 장면(use): AI가 사진을 참고해 상품 여러 개 + 소품까지 장면 전체를 그림 (단독 선택, 패키지에는 쓸 수 없음)
+  // 사용 장면(use): AI가 사진을 참고해 상품 여러 개 + 소품까지 장면 전체를 그림 (단독 선택, 패키지(세트)는 구성 수량대로 그렸는지 개수 검사)
   const [mainMode, setMainMode] = useState<'cutout' | 'scene' | 'both' | 'use'>('cutout');
   // 장면을 AI가 학습한 스타일/기본 구성에 맡기지 않고 직접 입력하고 싶을 때
   // ("추가 이미지에다가 프롬프트를 내가 입력할 수 있어야해"라는 요청으로 추가) -
@@ -826,8 +831,8 @@ function ProjectEditor({
     .filter((p) => p.items.length > 0);
   const packageUnitCount = (p: { items: { qty: number }[] }) => p.items.reduce((s, i) => s + i.qty, 0);
   const usePackageOnly = packageOnly && validPackages.length > 0;
-  // 패키지 1개당 만들어지는 메인 장수 (사용 장면은 패키지 메인을 만들지 않는다)
-  const pkgMainPer = mainMode === 'both' ? 2 : mainMode === 'use' ? 0 : 1;
+  // 패키지 1개당 만들어지는 메인 장수
+  const pkgMainPer = mainMode === 'both' ? 2 : 1;
   const setBatchCountFor = (key: string, value: number) =>
     setBatchCounts((prev) => ({
       ...prev,
@@ -1405,7 +1410,7 @@ function ProjectEditor({
                   {
                     value: 'use',
                     label: '사용 장면 (일반 판매용)',
-                    desc: 'AI가 상품 사진을 참고해 사용 장면 전체(예: 욕실 선반 위 수납함 여러 개에 소품을 담아둔 모습)를 그려요. 상품이 원본과 달라질 수 있어 자동 검사하고, 다르면 원본 사진으로 대체해요. 패키지(세트)에는 쓸 수 없어요.',
+                    desc: 'AI가 상품 사진을 참고해 사용 장면 전체(예: 욕실 선반 위 수납함 여러 개에 소품을 담아둔 모습)를 그려요. 상품이 원본과 달라질 수 있어 자동 검사하고, 다르면 원본 사진으로 대체해요. 패키지(세트)는 구성 수량대로 그려졌는지 개수까지 검사해요.',
                   },
                 ] as const
               ).map((o) => (
@@ -1458,13 +1463,13 @@ function ProjectEditor({
               {mainMode === 'use' && (
                 <span className="block">아래 &quot;상품 특징 메모&quot;에 &apos;칸막이 2개&apos;처럼 부품 개수를 적으면 사용 장면에서도 그대로 지켜요.</span>
               )}
-              {mainMode === 'use' && validPackages.length > 0 && !usePackageOnly && (
-                <span className="block">패키지 메인은 만들지 않아요 (사용 장면은 패키지(세트)에 쓸 수 없어요).</span>
-              )}
-              {mainMode === 'use' && usePackageOnly && (
-                <span className="block text-[11px] text-red-600 font-semibold">
-                  ⚠ 패키지만 만들기에서는 사용 장면을 쓸 수 없어요. 메인 종류를 누끼 또는 연출샷으로 바꿔주세요.
-                </span>
+              {mainMode === 'use' && validPackages.length > 0 && (
+                <>
+                  <span className="block">
+                    패키지(세트)에도 사용 장면 1장씩 만들어요. 구성 수량(예: 검정 1 + 회색 1 = 2개)만큼 그려졌는지 AI가 세어 검사하고, 개수가 안 맞으면 원본 사진으로 대신하지 않고 실패로 표시해요 (&apos;다시 생성&apos;으로 재시도). 패키지 하나에 1~3분 걸려서 2개까지 권장해요.
+                  </span>
+                  <span className="block">패키지 합계 수량은 2~20개만 가능해요. 수량 배지는 붙지 않고, 말로 수정은 막혀 있어요 (개수가 틀어지지 않게).</span>
+                </>
               )}
               {mainMode === 'use' && stagedMain && (
                 <span className="block text-warn">사용 장면만 만들면 아래 &quot;연출컷 유지&quot;는 적용되지 않아요 (누끼 메인에만 적용돼요).</span>
@@ -1830,8 +1835,7 @@ function ProjectEditor({
           )}
           <button
             onClick={handleBatchGenerate}
-            disabled={(isPending && busyId === 'batch') || (batchFiles.length === 0 && !batchUrl.trim()) || (mainMode === 'use' && usePackageOnly)}
-            title={mainMode === 'use' && usePackageOnly ? '사용 장면은 패키지만 만들기에서 쓸 수 없어요. 메인 종류를 바꿔주세요.' : undefined}
+            disabled={(isPending && busyId === 'batch') || (batchFiles.length === 0 && !batchUrl.trim())}
             className="btn-primary px-4 py-1.5 text-xs font-semibold disabled:opacity-50 justify-self-start"
           >
             {isPending && busyId === 'batch'

@@ -30,7 +30,7 @@ import {
   VISION_MODEL,
   THUMBNAIL_SIZE,
 } from '@/lib/imageProcessing';
-import { generateWithVerification, generateCandidatesWithVerification, verifyProductMatch, buildFixNote, type MatchVerdict } from '@/lib/outputVerifier';
+import { generateWithVerification, generateCandidatesWithVerification, verifyProductMatch, buildFixNote, countSaleUnits, type MatchVerdict } from '@/lib/outputVerifier';
 import { effectiveParts, mergeFacts, normalizeFacts, type PartsSpec, type PartFact } from '@/lib/mainMode';
 
 export type ShotLayout = 'caption' | 'bullets' | 'badge';
@@ -832,6 +832,8 @@ export async function generateUseSceneMainImage(input: {
   productNote?: string | null; // 사용자가 적은 상품 특징 메모 (부품 명세·프롬프트에 반영)
   facts?: PartFact[]; // 사용자가 알려준 원본의 부품 개수 (명세보다 우선)
   deadlineAt?: number; // 이 시각이 지나면 두 번째 생성은 하지 않고 바로 원본 크롭으로 대체
+  // 패키지(세트) 사용 장면: 원본은 구성 수량대로 담은 합성 사진. 그림 속 판매 상품이 정확히 이 개수여야 하고, 못 맞추면 원본 대체 없이 오류를 던진다
+  packageUnits?: number;
 }): Promise<{
   buffer: Buffer;
   result: 'ok' | 'skipped' | 'retried' | 'fallback';
@@ -839,6 +841,7 @@ export async function generateUseSceneMainImage(input: {
   parts: PartsSpec | null; // 사진에서 읽은 부품 명세 (facts는 합치지 않은 원본 - 호출 쪽이 보관)
   candidates: { requested: number; generated: number; passed: number };
 }> {
+  if (input.packageUnits && input.packageUnits >= 2) return generatePackageUseScene(input as typeof input & { packageUnits: number });
   // 부품 명세 1회. 실패하면 예전 글 명세로 대신하고, 그것도 실패하면 명세 없이 진행한다 (전체를 깨지 않는다)
   const partsRead = await describeProductParts(input.productImage, input.productNote).catch(() => null);
   const appearanceText = partsRead?.summary ? partsRead.summary : (await describeProductAppearance(input.productImage).catch(() => null)) ;
@@ -863,6 +866,61 @@ export async function generateUseSceneMainImage(input: {
     canRetry: () => !(input.deadlineAt && Date.now() > input.deadlineAt),
   });
   return { buffer: r.buffer, result: r.result, issues: r.issues, parts: partsRead, candidates: r.candidates };
+}
+
+// 패키지(세트) 사용 장면. 원본은 구성 수량대로 만든 합성 사진이라 부품 명세는 읽지 않고(여러 개가 섞여 개수가 틀어짐),
+// "판매 상품 정확히 N개" 규칙으로 그리게 한 뒤 ① 상품 일치 검사 ② 그려진 개수 블라인드 세기를 둘 다 통과한 것만 쓴다.
+// 검사를 못 했거나 개수가 안 맞으면 원본 크롭으로 대체하지 않고 실패시킨다(수량이 틀린 이미지는 판매 문제가 된다).
+async function generatePackageUseScene(input: {
+  productImage: { buffer: Buffer; mimeType: string };
+  brief: Pick<StyleBrief, 'background' | 'props' | 'lighting'>;
+  productName?: string | null;
+  hint?: string | null;
+  productNote?: string | null;
+  deadlineAt?: number;
+  packageUnits: number;
+}): Promise<{
+  buffer: Buffer;
+  result: 'ok' | 'skipped' | 'retried' | 'fallback';
+  issues: string[];
+  parts: PartsSpec | null;
+  candidates: { requested: number; generated: number; passed: number };
+}> {
+  const n = input.packageUnits;
+  const unitsRule = `[절대 규칙] 장면에는 판매 상품이 **정확히 ${n}개** 있어야 합니다 (첨부 사진에 놓인 ${n}개와 같은 상품, 같은 색·모양). ${n}개보다 많거나 적게 그리면 실패입니다. 선반·바구니·화장품·수건 같은 소품은 판매 상품과 확실히 다른 종류와 모양으로 그리고, 판매 상품과 비슷한 수납함·용기는 소품으로 그리지 마세요. ${n}개가 모두 한눈에 보이게, 겹치지 않고 가장자리에 잘리지 않게 놓으세요.`;
+  const name = (input.productName || '').trim();
+  const hint = [(input.hint || '').trim(), `${name || '첨부 사진의 상품'} ${n}개가 한 장면에 함께 놓여 실제로 쓰이는 자연스러운 생활 공간`].filter(Boolean).join('. ');
+  const productHint = name ? `상품명: ${name}` : null;
+  const r = await generateCandidatesWithVerification({
+    candidates: USE_CANDIDATES,
+    generate: (fixNote) =>
+      requestUseScene({
+        productImage: input.productImage,
+        brief: input.brief,
+        productName: input.productName,
+        hint,
+        productNote: input.productNote,
+        partsRule: unitsRule,
+        appearanceSpec: null,
+        fixNote,
+      }),
+    verify: async (g): Promise<MatchVerdict> => {
+      const [m, c] = await Promise.all([
+        verifyProductMatch(input.productImage, g, { productHint, sceneUse: true, parts: null, strict: true }),
+        countSaleUnits(input.productImage, g),
+      ]);
+      const issues = [...(m.ok ? [] : m.issues)];
+      if (m.skipped) issues.push('상품이 원본과 같은지 자동 검사를 하지 못했어요');
+      if (c === null) issues.push('그려진 상품 개수를 세지 못했어요');
+      else if (c !== n) issues.push(`판매 상품이 정확히 ${n}개여야 하는데 ${c}개로 그려졌어요`);
+      return { ok: issues.length === 0, issues, skipped: false, originalType: m.originalType, resultType: m.resultType };
+    },
+    fallback: async () => {
+      throw new Error(`패키지 구성(${n}개)과 같은 개수·모양으로 그려지지 않아서 사용 장면을 만들지 않았어요. 다시 생성해보세요.`);
+    },
+    canRetry: () => !(input.deadlineAt && Date.now() > input.deadlineAt),
+  });
+  return { buffer: r.buffer, result: r.result, issues: r.issues, parts: null, candidates: r.candidates };
 }
 
 // ---------------------------------------------------------------------------
