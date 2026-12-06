@@ -257,7 +257,15 @@ export default function DetailAutoComposer({ project, sectionCount }: { project:
     setUploadProgress({ done: 0, total: items.length });
     const uploaded: UploadedPhoto[] = [];
     let doneCount = 0;
-    for (const group of chunks(items, CHUNK)) {
+    // 묶음을 3개까지 동시에 올린다 (사진이 많을 때 한 묶음씩 하면 너무 오래 걸린다). 일반 API라서 동시에 처리된다.
+    const groups = chunks(items, CHUNK);
+    const groupResults: UploadedPhoto[][] = groups.map(() => []);
+    let nextGroup = 0;
+    const uploadWorker = async () => {
+      for (;;) {
+        const gi = nextGroup++;
+        if (gi >= groups.length) return;
+        const group = groups[gi];
       const groupStartedAt = Date.now();
       group.forEach((it) => patchSource(it.id, { status: 'uploading', error: undefined, startedAt: groupStartedAt, timings: undefined }));
       const fd = new FormData();
@@ -292,12 +300,16 @@ export default function DetailAutoComposer({ project, sectionCount }: { project:
           patchSource(it.id, { status: 'error', error: r?.error ?? '업로드 실패' });
         } else {
           patchSource(it.id, { status: 'done', analysisFailed: !r.analysis, overlaysRemoved: r.overlaysRemoved, timings: r.timings });
-          uploaded.push({ name: it.file.name, colorLabel: it.colorLabel, url: r.url, analysis: r.analysis });
+          groupResults[gi].push({ name: it.file.name, colorLabel: it.colorLabel, url: r.url, analysis: r.analysis });
         }
       });
       doneCount += group.length;
       setUploadProgress({ done: doneCount, total: items.length });
-    }
+    
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(3, groups.length) }, uploadWorker));
+    uploaded.push(...groupResults.flat());
     if (uploaded.length === 0) {
       setError('사진을 하나도 올리지 못했어요. 잠시 후 다시 시도해주세요.');
       setStage('idle');
@@ -370,21 +382,26 @@ export default function DetailAutoComposer({ project, sectionCount }: { project:
 
     // 3) 구성 기획 (사진 분석 + 쿠팡 흐름 + 취급 옵션)
     setStage('plan');
-    let planRes: Awaited<ReturnType<typeof planDetailPage>>;
-    try {
-      planRes = await planDetailPage(project.id, {
-        productName,
-        category,
-        colorsText,
-        sizesText,
-        sizeTable: parsedSize.table ? { ...parsedSize.table, note: sizeNote } : null,
-        sizeMapText,
-        flow: learnedFlow,
-        flowError: learnedFlow ? null : flowError,
-        sources: uploaded.map((u) => ({ url: u.url, colorLabel: u.colorLabel, analysis: u.analysis })),
-      });
-    } catch (e: any) {
-      planRes = { error: e?.message || '구성 기획 요청이 실패했어요.' };
+    let planRes: Awaited<ReturnType<typeof planDetailPage>> | undefined;
+    // AI가 한 번 느리거나 실패해도 올린 사진·분석은 그대로 두고 기획만 한 번 더 시도한다 (처음부터 다시 기다리지 않게)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        planRes = await planDetailPage(project.id, {
+          productName,
+          category,
+          colorsText,
+          sizesText,
+          sizeTable: parsedSize.table ? { ...parsedSize.table, note: sizeNote } : null,
+          sizeMapText,
+          flow: learnedFlow,
+          flowError: learnedFlow ? null : flowError,
+          sources: uploaded.map((u) => ({ url: u.url, colorLabel: u.colorLabel, analysis: u.analysis })),
+        });
+      } catch (e: any) {
+        planRes = { error: e?.message || '구성 기획 요청이 실패했어요.' };
+      }
+      if (planRes && !('error' in planRes)) break;
+      if (attempt === 0) pushLog(`구성 기획 실패(${planRes?.error ?? NO_SERVER_RESULT}) - 한 번 더 시도해요`);
     }
     if (!planRes || 'error' in planRes) {
       setError(planRes?.error ?? '구성 기획에 실패했어요.');

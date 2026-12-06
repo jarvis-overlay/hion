@@ -24,17 +24,20 @@ async function callGeminiText(prompt: string): Promise<string> {
   }
   const model = process.env.GEMINI_VISION_MODEL || 'gemini-3.6-flash';
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 90000);
+  // Cloudflare가 100초에서 요청을 끊으므로 그 전에(85초) 우리가 먼저 알려준다
+  const timeout = setTimeout(() => controller.abort(), 85000);
   try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-      {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+    const post = (generationConfig?: Record<string, unknown>) =>
+      fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: prompt }] }] }),
+        body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: prompt }] }], ...(generationConfig ? { generationConfig } : {}) }),
         signal: controller.signal,
-      }
-    );
+      });
+    // 이 작업은 "생각"이 필요 없는 정리·기획이라 생각 단계를 꺼서 빠르게 받는다. 모델이 그 설정을 거부하면(400) 설정 없이 다시 보낸다.
+    let res = await post({ thinkingConfig: { thinkingBudget: 0 } });
+    if (res.status === 400) res = await post();
     const json: any = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(json?.error?.message || `Gemini API 오류 (HTTP ${res.status})`);
@@ -856,15 +859,18 @@ export async function planDetailSectionsRaw(input: {
     ? `${selling.sizes.join(', ')} (${selling.sizes.length}가지)`
     : '입력 안 함 - 사이즈는 언급하지 마세요';
 
+  // 사진이 많으면(20장 이상도 있음) 프롬프트가 길어져 AI 응답이 느려진다. 사진당 분량을 줄이고, 사용 불가 사진은 한 줄만 쓴다.
   const photoLines = input.photos
     .map((p) => {
+      if (!p.usable) return `사진 ${p.index + 1}번 [사용 불가: ${p.reason}] 종류=${p.role}${p.facts.length ? `
+  확인된 사실: ${p.facts.slice(0, 3).join(' | ')}` : ''}`;
       const head = `사진 ${p.index + 1}번 [${p.usable ? '사용 가능' : '사용 불가: ' + p.reason}] 종류=${p.role}${
         p.colorLabel ? ` / 색상=${p.colorLabel}` : ''
       }`;
       const body = [
-        p.description && `  내용: ${p.description}`,
-        p.facts.length ? `  확인된 사실: ${p.facts.join(' | ')}` : '',
-        p.koreanTexts.length ? `  사진 속 문구(번역): ${p.koreanTexts.slice(0, 8).join(' | ')}` : '',
+        p.description && `  내용: ${p.description.slice(0, 120)}`,
+        p.facts.length ? `  확인된 사실: ${p.facts.slice(0, 5).join(' | ')}` : '',
+        p.koreanTexts.length ? `  사진 속 문구(번역): ${p.koreanTexts.slice(0, 5).join(' | ')}` : '',
         p.colorsShown.length ? `  사진에 보이는 색상: ${p.colorsShown.join(', ')}` : '',
       ]
         .filter(Boolean)
