@@ -288,7 +288,7 @@ export async function diffusionPatch(
 // 영역(px)을 주변 색을 이어서 부드럽게 채워 지운다(diffusionPatch). 가장자리는 부드럽게 섞는다.
 // 영역이 이미지의 큰 부분을 차지하면 건드리지 않는다.
 // stats.skippedArea: 크기·경계 조건 때문에 채우지 못하고 그대로 둔 영역의 넓이(px) - 글자가 남았다는 뜻
-export async function inpaintRects(buffer: Buffer, rects: PxRect[], stats?: { skippedArea: number }): Promise<Buffer> {
+export async function inpaintRects(buffer: Buffer, rects: PxRect[], stats?: { skippedArea: number; skippedRects?: PxRect[] }): Promise<Buffer> {
   const meta = await sharp(buffer).metadata();
   const W = meta.width || 0;
   const H = meta.height || 0;
@@ -319,14 +319,20 @@ export async function inpaintRects(buffer: Buffer, rects: PxRect[], stats?: { sk
     // 그래서 주변 색을 안쪽으로 부드럽게 이어 채운다(새로운 물체가 생기지 않는다).
     if (t.w * t.h > W * H * BLUR_MAX_AREA) {
       // 큰 영역을 채우면 상품 위에 흐린 덩어리가 생긴다. 글자가 조금 남는 게 낫다.
-      if (stats) stats.skippedArea += t.w * t.h;
+      if (stats) {
+        stats.skippedArea += t.w * t.h;
+        stats.skippedRects?.push(t);
+      }
       continue;
     }
     let patch: Buffer;
     try {
       patch = await diffusionPatch(current, W, H, t, true, RING_MAX_EDGE_FRACTION);
     } catch {
-      if (stats) stats.skippedArea += t.w * t.h;
+      if (stats) {
+        stats.skippedArea += t.w * t.h;
+        stats.skippedRects?.push(t);
+      }
       continue; // 못 채우면 그 영역은 손대지 않는다
     }
 
@@ -349,6 +355,28 @@ export async function inpaintRects(buffer: Buffer, rects: PxRect[], stats?: { sk
   return sharp(current, rawOpt).jpeg({ quality: 92 }).toBuffer();
 }
 
+// 지우지 못한 글자 상자(px)가 전부 사진의 위쪽 또는 아래쪽 띠 안에 있으면 그 띠를 잘라낸 사진을 돌려준다.
+// 남는 높이가 원본의 60% 미만이거나, 글자가 가운데에 걸쳐 있으면 null(자르지 않음).
+export async function cropAwayEdgeText(buffer: Buffer, rects: PxRect[]): Promise<Buffer | null> {
+  const meta = await sharp(buffer).metadata();
+  const W = meta.width || 0;
+  const H = meta.height || 0;
+  if (!W || !H || rects.length === 0) return null;
+  const margin = 6;
+  let top = 0;
+  let bottom = H;
+  for (const r of rects) {
+    const center = r.y + r.h / 2;
+    if (center < H / 2) top = Math.max(top, Math.ceil(r.y + r.h + margin));
+    else bottom = Math.min(bottom, Math.floor(r.y - margin));
+  }
+  top = Math.min(H, Math.max(0, top));
+  bottom = Math.max(0, Math.min(H, bottom));
+  if (bottom - top < H * 0.6) return null;
+  if (top === 0 && bottom === H) return null;
+  return sharp(buffer).extract({ left: 0, top, width: W, height: bottom - top }).jpeg({ quality: 92 }).toBuffer();
+}
+
 // 글자/아이콘을 찾아서 지운다. 결과를 다시 검사해서 남은 게 있으면 한 번 더(최대 3번)
 // 지운다. 검사/지우기가 실패해도 이미지 생성 전체를 막지 않고 원본을 그대로 돌려준다.
 // opts.deadlineMs: 이 시간(ms)이 지나면 더 기다리지 않고 그때까지 지운 결과를 돌려준다.
@@ -363,6 +391,7 @@ export async function removeOverlays(
   let currentMime = mimeType;
   let removed = 0;
   let coverage = 0;
+  const leftoverRects: PxRect[] = [];
   let leftover = 0; // 찾았지만 못 지우고 남긴 글자·그래픽 영역이 이미지에서 차지하는 비율 (0~1)
   const startedAt = Date.now();
   const deadlineAt = opts.deadlineMs ? startedAt + opts.deadlineMs : Infinity;
@@ -405,8 +434,9 @@ export async function removeOverlays(
           return { buffer, mimeType, removed: 0, error: null, coverage, textHeavy: true, leftover: coverage };
         }
       }
-      const stats = { skippedArea: 0 };
+      const stats = { skippedArea: 0, skippedRects: [] as PxRect[] };
       current = await inpaintRects(current, rects, stats);
+      leftoverRects.push(...stats.skippedRects);
       leftover = Math.max(leftover, Math.min(1, stats.skippedArea / (W * H)));
       currentMime = 'image/jpeg';
       removed += regions.length;
@@ -414,6 +444,13 @@ export async function removeOverlays(
     // 지우고 났더니 흰 바탕에 선만 남았다면 글자·그림 위주 이미지다: 지운 결과를 버리고 알린다
     if (removed > 0 && (await isMostlyBlank(current)) && !(await isMostlyBlank(buffer))) {
       return { buffer, mimeType, removed: 0, error: null, coverage: Math.max(coverage, TEXT_HEAVY_COVERAGE), textHeavy: true, leftover: Math.max(coverage, TEXT_HEAVY_COVERAGE) };
+    }
+    // 못 지운 글자가 사진의 맨 위/맨 아래 띠(제목 줄 등)에만 있으면 그 띠를 잘라낸다. 가운데 상품이 남는 만큼만 자른다.
+    if (leftover > 0 && leftoverRects.length > 0) {
+      const cropped = await cropAwayEdgeText(current, mergeRects(leftoverRects, 0));
+      if (cropped) {
+        return { buffer: cropped, mimeType: 'image/jpeg', removed, error: null, coverage, textHeavy: false, leftover: 0 };
+      }
     }
     return { buffer: current, mimeType: currentMime, removed, error: null, coverage, textHeavy: false, leftover };
   } catch (e: any) {

@@ -543,11 +543,12 @@ export async function fitToCanvas(buffer: Buffer, w: number, h: number): Promise
   // (예전엔 같은 사진을 키워서 흐리게 깔았는데, 흐림이 약해 선반·병이 알아볼 수 있게 남아 모자이크처럼 겹쳐 보였다)
   const padX = Math.max(0, w - fw);
   const padY = Math.max(0, h - fh);
-  const bg = await sharp(fg)
+  // sharp는 호출 순서와 상관없이 resize를 extend보다 먼저 실행한다. 한 줄로 이어 쓰면 확대한 뒤에 여백이 더 붙어
+  // 결과가 w×h보다 커지고, 나중 합성에서 "Image to composite must have same dimensions or smaller" 오류가 난다. 단계를 나눈다.
+  const extended = await sharp(fg)
     .extend({ left: Math.floor(padX / 2), right: Math.ceil(padX / 2), top: Math.floor(padY / 2), bottom: Math.ceil(padY / 2), extendWith: 'copy' })
-    .resize({ width: w, height: h, fit: 'fill' })
-    .blur(48)
     .toBuffer();
+  const bg = await sharp(extended).resize({ width: w, height: h, fit: 'fill' }).blur(48).toBuffer();
   // 사진 가장자리를 부드럽게 풀어서 흐린 배경과 이어지는 경계선이 안 보이게 한다
   const mask = createCanvas(fw, fh);
   const mx = mask.getContext('2d');
