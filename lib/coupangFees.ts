@@ -7,7 +7,9 @@
 export interface CoupangFeeCategory {
   name: string;
   pct: number; // 부가세 별도 요율(%)
-  source: 'main' | 'blog'; // main = 정리글 표(공식 안내 인용), blog = 한 곳에서만 확인된 값
+  // main = 정리글 표(공식 안내 인용), blog = 한 곳에서만 확인된 값,
+  // official = 쿠팡 공식 카테고리별 수수료표(2019-11-25 기준 표기), settlement = 실제 정산서(2026-12)에서 확인한 값
+  source: 'main' | 'blog' | 'official' | 'settlement';
 }
 
 export const COUPANG_FEE_CATEGORIES: CoupangFeeCategory[] = [
@@ -29,6 +31,18 @@ export const COUPANG_FEE_CATEGORIES: CoupangFeeCategory[] = [
   { name: '완구/취미', pct: 10.8, source: 'blog' },
   { name: '문구/사무용품', pct: 10.8, source: 'blog' },
   { name: '출산/유아', pct: 10.0, source: 'blog' },
+  // 실제 정산서(2026-12)에서 수수료율을 확인한 세부 카테고리 - 같은 "생활용품"이어도 수납/정리는 7.8%가 아니라 10.8%다
+  { name: '수납/정리용품', pct: 10.8, source: 'settlement' },
+  { name: '신발장', pct: 10.8, source: 'settlement' },
+  { name: '양말', pct: 10.5, source: 'settlement' },
+  { name: '남성팬티', pct: 10.5, source: 'settlement' },
+  { name: 'USB/휴대용선풍기', pct: 7.8, source: 'settlement' },
+  // 쿠팡 공식 카테고리별 판매수수료표(생활용품·주방 등 세부)
+  { name: '주방용품', pct: 10.8, source: 'official' },
+  { name: '청소/세탁/욕실용품', pct: 10.8, source: 'official' },
+  { name: '공구/철물/DIY', pct: 10.8, source: 'official' },
+  { name: '방향/탈취/살충제', pct: 10.0, source: 'official' },
+  { name: '반려/애완용품', pct: 10.8, source: 'official' },
 ];
 
 // 부가세 10%를 더한 요율 (소수 첫째 자리까지): 7.8 -> 8.6

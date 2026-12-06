@@ -122,29 +122,66 @@ export interface RgFeeTable {
   vat: boolean; // true면 합계에 부가세 10%를 더해서 반영
 }
 
-// 쿠팡 공식 패션 카테고리 안내의 "시작 요금"(부가세 별도). 뷰티 안내 등 다른 카테고리는 배송비가 더 높게 표기돼 있어서
-// 실제 요금은 윙에서 확인해 고쳐야 한다.
+// ---- 실제 정산서에서 뽑은 극소형 요금 (2026-12-06 정산, 부가세 별도) ----
+// 쿠팡 WING "정산 내역"의 입출고비·배송비 파일(주문별 발생비용(A) − 프로모션 할인(B) = 실제 청구액)을 집계한 값이다.
+// 같은 극소형이어도 카테고리·판매가에 따라 청구액이 달라서 카테고리별로 따로 둔다. 파일에 극소형만 있어서 다른 사이즈는 실측값이 없다.
+// 정가(A)는 입출고 1,650 / 배송 2,200 으로 모든 줄이 같았고, 실제로는 프로모션 할인이 빠진 금액을 낸다.
+// 프로모션이 끝나면 정가로 올라갈 수 있다(종료 시점은 공식 확인 못 함).
+export interface RgActualXs {
+  id: string;
+  name: string; // 정산서의 카테고리 (대 > 소)
+  priceNote: string; // 정산서에서 확인한 판매가 범위
+  inout: number; // 입출고비 실청구액 (부가세 별도)
+  delivery: number; // 배송비 실청구액 (부가세 별도)
+}
+export const RG_XS_LIST_PRICE: RgFeeRow = { inout: 1650, delivery: 2200 }; // 프로모션 할인 전 정가(부가세 별도)
+export const RG_ACTUAL_XS: RgActualXs[] = [
+  { id: 'home', name: '홈 > 가구/수납/정리', priceNote: '판매가 6,640~8,300원', inout: 925, delivery: 1425 },
+  { id: 'acc', name: '악세서리 > 기타 악세서리', priceNote: '판매가 6,120~8,800원', inout: 800, delivery: 1350 },
+  { id: 'kitchen', name: '주방 > 주방잡화', priceNote: '판매가 6,300~6,500원', inout: 800, delivery: 1350 },
+  { id: 'underwear', name: '의류 > 속옷/잠옷', priceNote: '판매가 9,690원', inout: 1000, delivery: 1650 },
+  { id: 'season', name: '가전 > 계절가전', priceNote: '판매가 28,900~29,800원', inout: 1250, delivery: 2150 },
+];
+
+// 극소형은 위 실측값(홈 > 가구/수납/정리 기준), 나머지 사이즈는 실측값이 없어서 쿠팡 공식 "비용/수수료" 페이지의 시작 요금(부가세 별도)이다.
+// 시작 요금은 실제보다 낮다(극소형 입출고 시작 600원 vs 실측 800~1,250원). 실제 요금은 카테고리·판매가에 따라 달라서 윙에서 확인해 고쳐야 한다.
 export const RG_DEFAULT_TABLE: RgFeeTable = {
   fees: {
-    xs: { inout: 600, delivery: 1125 },
-    s: { inout: 650, delivery: 1250 },
-    m: { inout: 1250, delivery: 1500 },
-    l1: { inout: 1375, delivery: 1700 },
-    l2: { inout: 1375, delivery: 2900 },
-    xl: { inout: 1375, delivery: 3500 },
+    xs: { inout: 925, delivery: 1425 },
+    s: { inout: 650, delivery: 1550 },
+    m: { inout: 1250, delivery: 2100 },
+    l1: { inout: 1375, delivery: 2200 },
+    l2: { inout: 1375, delivery: 4100 },
+    xl: { inout: 1375, delivery: 5600 },
   },
   // 쿠팡 요금은 부가세 별도로 표기된다. 이 앱의 수수료 칸(8.6% = 생활용품 7.8% × 1.1)이 부가세 포함 기준이라 요금도 같은 기준(×1.1)으로 맞춘다.
   vat: true,
 };
 
+// 이 사이즈는 실제 정산서에서 확인한 값이다 (나머지는 공식 시작 요금)
+export const RG_MEASURED_SIZES: RgSizeId[] = ['xs'];
+
 // 쿠팡 공식 공개 페이지 두 곳의 "시작 요금"(2026-11-20 확인). 같은 시점인데 배송비 표기가 달라서(카테고리·판매가별 최종 금액은 WING 로그인 안쪽 표에만 있다) 둘 다 프리셋으로 둔다.
 //  - 'general': marketplace.coupang.com/rocketgrowth-fee-after-zerocostpromotion ("로켓그로스 비용/수수료")
 //  - 'fashion': marketplace.coupang.com/rocket-growth/product-categories/clothes · core-fashion(생활 필수품) 안내
-export const RG_PRESETS: { id: 'general' | 'fashion'; name: string; fees: RgFeeTable['fees'] }[] = [
+// 프리셋은 일부 사이즈만 담을 수 있다(없는 사이즈는 지금 표 값을 그대로 둔다).
+export interface RgPreset {
+  id: string;
+  name: string;
+  fees: Partial<RgFeeTable['fees']>;
+}
+export const RG_PRESETS: RgPreset[] = [
   {
     id: 'fashion',
     name: '패션·생활필수품 안내',
-    fees: RG_DEFAULT_TABLE.fees,
+    fees: {
+      xs: { inout: 600, delivery: 1125 },
+      s: { inout: 650, delivery: 1250 },
+      m: { inout: 1250, delivery: 1500 },
+      l1: { inout: 1375, delivery: 1700 },
+      l2: { inout: 1375, delivery: 2900 },
+      xl: { inout: 1375, delivery: 3500 },
+    },
   },
   {
     id: 'general',
@@ -159,6 +196,29 @@ export const RG_PRESETS: { id: 'general' | 'fashion'; name: string; fees: RgFeeT
     },
   },
 ];
+
+// 프리셋을 지금 표에 얹은 새 요금표 (프리셋에 없는 사이즈·부가세 설정은 그대로)
+export function applyRgFees(table: RgFeeTable, fees: Partial<RgFeeTable['fees']>): RgFeeTable {
+  const next: RgFeeTable = { ...table, fees: { ...table.fees } };
+  for (const s of RG_SIZES) {
+    const row = fees[s.id];
+    if (row) next.fees[s.id] = { inout: row.inout, delivery: row.delivery };
+  }
+  return next;
+}
+
+// 예전 기본값(패션·생활필수품 시작 요금)과 같은 값이면, 사용자가 고친 게 아니라 옛 기본값이 저장된 것이다.
+const LEGACY_DEFAULT_FEES: RgFeeTable['fees'] = {
+  xs: { inout: 600, delivery: 1125 },
+  s: { inout: 650, delivery: 1250 },
+  m: { inout: 1250, delivery: 1500 },
+  l1: { inout: 1375, delivery: 1700 },
+  l2: { inout: 1375, delivery: 2900 },
+  xl: { inout: 1375, delivery: 3500 },
+};
+function isLegacyDefault(t: RgFeeTable): boolean {
+  return RG_SIZES.every((s) => t.fees[s.id].inout === LEGACY_DEFAULT_FEES[s.id].inout && t.fees[s.id].delivery === LEGACY_DEFAULT_FEES[s.id].delivery);
+}
 
 export function cloneDefaultTable(): RgFeeTable {
   return { fees: Object.fromEntries(RG_SIZES.map((s) => [s.id, { ...RG_DEFAULT_TABLE.fees[s.id] }])) as RgFeeTable['fees'], vat: RG_DEFAULT_TABLE.vat };
@@ -195,7 +255,10 @@ const TABLE_KEY = 'hion.rocketGrowthFees.v1';
 export function loadRgTable(): RgFeeTable {
   try {
     const raw = localStorage.getItem(TABLE_KEY);
-    return raw ? normalizeTable(JSON.parse(raw)) : cloneDefaultTable();
+    if (!raw) return cloneDefaultTable();
+    const saved = normalizeTable(JSON.parse(raw));
+    // 옛 기본값이 그대로 저장돼 있으면 사용자가 고친 게 아니므로 새 기본값(실측 반영, 부가세 포함)으로 바꾼다
+    return isLegacyDefault(saved) ? cloneDefaultTable() : saved;
   } catch {
     return cloneDefaultTable();
   }

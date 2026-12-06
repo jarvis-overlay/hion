@@ -4,8 +4,12 @@ import { useEffect, useId, useRef, useState } from 'react';
 import type { useMarginFields } from '@/lib/useMarginFields';
 import ShippingCostCalculator, { type ShippingCalcState, type ShippingDims } from '@/components/ShippingCostCalculator';
 import {
+  RG_ACTUAL_XS,
+  RG_MEASURED_SIZES,
   RG_PRESETS,
   RG_SIZES,
+  RG_XS_LIST_PRICE,
+  applyRgFees,
   classifyRocketGrowth,
   cloneDefaultTable,
   clearRgTable,
@@ -206,7 +210,7 @@ export function MarginDetailFields({
             <datalist id={categoryListId}>
               {COUPANG_FEE_CATEGORIES.map((c) => (
                 <option key={c.name} value={c.name}>
-                  수수료 {c.pct}% + 부가세 = {withVatPct(c.pct)}%{c.source === 'blog' ? ' ※' : ''}
+                  수수료 {c.pct}% + 부가세 = {withVatPct(c.pct)}%{c.source === 'blog' ? ' ※' : c.source === 'settlement' ? ' (정산서 확인)' : ''}
                 </option>
               ))}
             </datalist>
@@ -221,7 +225,13 @@ export function MarginDetailFields({
               ) : (
                 <p className="text-[11px] text-profit">
                   {feeMatched.name}: 수수료 {feeMatched.pct}% + 부가세 10% = {feeMatchedPct}% 자동 적용
-                  {feeMatched.source === 'blog' ? ' (※ 한 곳에서만 확인된 값)' : ''}
+                  {feeMatched.source === 'blog'
+                    ? ' (※ 한 곳에서만 확인된 값)'
+                    : feeMatched.source === 'settlement'
+                      ? ' (실제 정산서에서 확인한 값)'
+                      : feeMatched.source === 'official'
+                        ? ' (쿠팡 공식 수수료표, 2019년 기준 표기 - 윙에서 한 번 더 확인하세요)'
+                        : ''}
                 </p>
               )
             ) : category.trim() ? (
@@ -379,6 +389,11 @@ export function MarginDetailFields({
                   {shipAuto ? ' → ① 배송비 칸에 자동 반영됨' : ''}
                 </p>
               )}
+              {cls.id && !RG_MEASURED_SIZES.includes(cls.id) && (
+                <p className="text-[11px] text-warn">
+                  이 사이즈는 실제 정산 자료가 없어 쿠팡 공식 시작 요금(~원부터)을 쓰고 있어요. 실제 청구액은 더 높을 수 있으니 윙에서 확인해 요금표를 고쳐 주세요.
+                </p>
+              )}
               {shippingDiffers && !shipAuto && (
                 <button
                   type="button"
@@ -398,23 +413,50 @@ export function MarginDetailFields({
             <summary className="cursor-pointer text-accent">로켓그로스 요금표 확인·수정 (입출고비 + 배송비)</summary>
             <div className="mt-2 grid gap-1.5">
               <p className="leading-relaxed">
-                기본값은 쿠팡 공식 공개 페이지의 <strong>시작 요금(&quot;~원부터&quot;, 부가세 별도)</strong>이에요. 공식 페이지끼리도 배송비 표기가 달라서
-                (패션·생활필수품 안내 1,125원~ / 일반 비용 안내 1,350원~) 위 버튼으로 고를 수 있어요. 실제 요금은 카테고리·판매가에 따라 달라서
-                윙(WING) 로그인 후 &quot;로켓그로스 비용&quot; 표대로 고쳐 쓰세요. 이 브라우저에 저장돼요.
+                <strong>극소형</strong>은 실제 정산서(2026-12, 입출고비·배송비 파일)에서 뽑은 <strong>실청구액(프로모션 할인 적용, 부가세 별도)</strong>이에요.
+                같은 극소형이어도 카테고리·판매가에 따라 달라서 아래 버튼으로 고를 수 있어요. 그 밖의 사이즈는 정산 자료가 없어 쿠팡 공식 공개 페이지의
+                시작 요금(&quot;~원부터&quot;)이라 실제보다 낮을 수 있어요. 실제 요금은 윙(WING)에서 확인해 고쳐 쓰세요. 이 브라우저에 저장돼요.
               </p>
               <div className="flex flex-wrap items-center gap-1.5">
-                <span>공식 시작 요금 불러오기:</span>
+                <span>극소형 정산 실측 불러오기:</span>
+                {RG_ACTUAL_XS.map((a) => (
+                  <button
+                    key={a.id}
+                    type="button"
+                    title={`${a.name} · ${a.priceNote} · 입출고 ${fmt(a.inout)} + 배송 ${fmt(a.delivery)} (부가세 별도)`}
+                    onClick={() => updateTable(applyRgFees(table, { xs: { inout: a.inout, delivery: a.delivery } }))}
+                    className="px-2 py-0.5 border border-paperLine text-accent"
+                  >
+                    {a.name.split(' > ')[1] ?? a.name}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  title="프로모션 할인 전 정가. 프로모션이 끝났을 때를 가정해 볼 때 쓰세요."
+                  onClick={() => updateTable(applyRgFees(table, { xs: RG_XS_LIST_PRICE }))}
+                  className="px-2 py-0.5 border border-paperLine text-warn"
+                >
+                  정가(할인 전)
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span>공식 시작 요금 불러오기(전 사이즈):</span>
                 {RG_PRESETS.map((pr) => (
                   <button
                     key={pr.id}
                     type="button"
-                    onClick={() => updateTable({ ...table, fees: JSON.parse(JSON.stringify(pr.fees)) })}
+                    onClick={() => updateTable(applyRgFees(table, pr.fees))}
                     className="px-2 py-0.5 border border-paperLine text-accent"
                   >
                     {pr.name}
                   </button>
                 ))}
               </div>
+              <p className="leading-relaxed">
+                실측 요금표(극소형, 부가세 별도):{' '}
+                {RG_ACTUAL_XS.map((a) => `${a.name} ${a.priceNote} → 입출고 ${a.inout.toLocaleString('ko-KR')} + 배송 ${a.delivery.toLocaleString('ko-KR')}`).join(' / ')}.
+                정가는 입출고 {RG_XS_LIST_PRICE.inout.toLocaleString('ko-KR')} + 배송 {RG_XS_LIST_PRICE.delivery.toLocaleString('ko-KR')}이고, 프로모션 할인이 빠진 금액을 내고 있어요.
+              </p>
               <div className="grid grid-cols-[4rem_1fr_1fr_4.5rem] gap-1 items-center">
                 <span />
                 <span className="text-[10px]">입출고비(원)</span>
