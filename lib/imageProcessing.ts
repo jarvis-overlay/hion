@@ -26,6 +26,7 @@ import { DETAIL_IMAGE_WIDTH, THUMBNAIL_IMAGE_SIZE } from './imageSpecs';
 import { packageGrid } from './thumbnailPackage';
 import { composeTemplate } from './packageCompose';
 import { refineCutoutWithAiMask } from './aiMask';
+import { solidifyHollowCutout } from '@/lib/cutoutSolid';
 import { resolveTemplate, BADGE_STRIP, type TemplateChoice } from './packageTemplates';
 import { normalizePartsSpec, type PartsSpec } from './mainMode';
 
@@ -1599,13 +1600,54 @@ export async function cutoutProductPhoto(
   if (opts.ready) {
     const flood = await removeWhiteBackgroundEdge(productImage.buffer, true);
     const out = opts.aiMask ? await refineFloodCutout(productImage.buffer, flood) : flood;
-    return sharp(out).trim().toBuffer();
+    return sharp(await fillHollowCutout(out)).trim().toBuffer();
   }
   const cropped = await cropToProduct(productImage.buffer, productImage.mimeType);
-  const cleaned = await cleanProductPhotoForCutout(cropped, productImage.mimeType);
+  let cleaned = await cleanProductPhotoForCutout(cropped, productImage.mimeType);
+  // AI 정리 단계가 배경을 하얗게 못 만들었으면(사진을 그대로 돌려주는 경우 포함) 누끼가 소품·배경 조각이 남은 채 거칠게 잘린다. 한 번 더 시도하고, 그래도 안 되면 오류로 알린다.
+  if (opts.aiMask && !(await hasWhiteBorder(cleaned.buffer))) {
+    cleaned = await cleanProductPhotoForCutout(cropped, productImage.mimeType);
+    if (!(await hasWhiteBorder(cleaned.buffer))) {
+      throw new Error('상품만 남기고 배경을 지우는 데 실패했어요 (AI가 배경을 깨끗하게 지우지 못했어요). 다시 시도하거나 배경이 단순한 사진으로 바꿔주세요.');
+    }
+  }
   const flood = await removeWhiteBackgroundEdge(cleaned.buffer);
   const out = opts.aiMask ? await refineFloodCutout(cleaned.buffer, flood) : flood;
-  return sharp(out).trim().toBuffer();
+  return sharp(opts.aiMask ? await fillHollowCutout(out) : out).trim().toBuffer();
+}
+
+// 이미지의 가장자리 한 줄이 대부분 흰색인가 (상품만 흰 배경에 남겼는지 확인)
+async function hasWhiteBorder(img: Buffer): Promise<boolean> {
+  const { data, info } = await sharp(img).flatten({ background: '#ffffff' }).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+  const { width: W, height: H, channels } = info;
+  let white = 0;
+  let total = 0;
+  const check = (x: number, y: number) => {
+    const i = (y * W + x) * channels;
+    total++;
+    if (Math.min(data[i], data[i + 1], data[i + 2]) >= 232) white++;
+  };
+  for (let x = 0; x < W; x++) {
+    check(x, 0);
+    check(x, H - 1);
+  }
+  for (let y = 1; y < H - 1; y++) {
+    check(0, y);
+    check(W - 1, y);
+  }
+  return total > 0 && white / total >= 0.8;
+}
+
+// 흰 상품이 속 빈 윤곽만 남은 누끼가 되는 문제를 고친다 (실패하면 입력 그대로)
+async function fillHollowCutout(png: Buffer): Promise<Buffer> {
+  try {
+    const r = await solidifyHollowCutout(png);
+    if (r.report.applied) console.warn(`[cutout] 속 빈 누끼를 채웠어요 (면적 ${r.report.growth.toFixed(1)}배)`);
+    return r.buffer;
+  } catch (e: any) {
+    console.warn('[cutout] 속 빈 누끼 보정 실패, 그대로 사용:', e?.message || e);
+    return png;
+  }
 }
 
 // flood 누끼를 AI 마스크로 보정 (의심 아님·실패 시 flood 그대로)
