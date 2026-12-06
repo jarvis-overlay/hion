@@ -350,6 +350,8 @@ export async function retrySection(
 // reuseBackground가 있으면 AI 배경 생성을 건너뛰고 그 사진 위에 문구만 다시
 // 합성한다 (생성된 섹션 수정 - 문구/디자인만 바꾸는 경우). 없으면 배경을
 // 새로 만들고, 나중에 수정할 때 재사용할 수 있게 따로 저장해둔다.
+const LEFTOVER_TEXT_MAX = 0.02;
+
 async function runGeneration(
   supabase: ReturnType<typeof createClient>,
   sectionId: string,
@@ -384,6 +386,8 @@ async function runGeneration(
         const productHint = [title && `상품명: "${title}".`, project?.category && `카테고리: ${project.category}.`]
           .filter(Boolean)
           .join(' ');
+        // 글자를 지우다 못 지우고 남긴 영역(물건 경계가 걸려 있거나 너무 커서)이 이만큼 넘으면 그 결과는 쓰지 않는다
+        let lastLeftover = 0;
         const verified = await generateWithVerification({
           generate: async (fixNote, attempt) => {
             // 인기상품 참고 사진이 다른 종류(예: 삼각팬티)를 섞어 넣는 일이 있어 다시 만들 땐 참고 사진을 뺀다
@@ -393,14 +397,24 @@ async function runGeneration(
             });
             // AI가 원본 사진 속 글자/아이콘(특히 중국어)을 다시 그려 넣는 일이 잦아서, 생성 결과를
             // 검사해 남은 글자/아이콘은 코드로 지운다. 실패해도 생성은 계속한다(원본 그대로 사용).
-            return (await removeOverlays(raw, 'image/jpeg')).buffer;
+            const cleaned = await removeOverlays(raw, 'image/jpeg');
+            lastLeftover = cleaned.leftover;
+            return cleaned.buffer;
           },
           verify: async (generated) =>
-            (await isMostlyBlank(generated))
+            lastLeftover > LEFTOVER_TEXT_MAX
+              ? { ok: false, issues: ['결과 그림에 글자·그래픽이 남아 있어요 (글자는 하나도 넣지 마세요)'], skipped: false }
+              : (await isMostlyBlank(generated))
               ? { ok: false, issues: ['결과가 거의 빈 이미지예요 (상품이 보이지 않음)'], skipped: false }
               : verifyProductMatch(productImage, generated, { productHint, allowColorChange: !!input.colorPrompt?.trim(), strict: true }),
           fallback: async () => {
             const clean = await removeOverlays(productImage.buffer, productImage.mimeType);
+            // 원본 사진에 지우지 못한 글자(중국어 등)가 많이 남았으면 그대로 내보내지 않는다
+            if (clean.textHeavy || clean.leftover > LEFTOVER_TEXT_MAX) {
+              throw new Error(
+                '이 사진은 글자·그래픽이 상품 위에 크게 얹혀 있어서 지울 수 없고, AI가 만든 결과도 원본과 달라서 쓰지 않았어요. 글자가 없거나 적은 사진으로 바꿔주세요.'
+              );
+            }
             return sharp(clean.buffer).jpeg({ quality: 92 }).toBuffer();
           },
         });
@@ -835,6 +849,8 @@ export type UploadedSource =
 // 업로드 한 번(사진 3장 묶음)이 Cloudflare 제한(100초)을 넘기면 연결이 끊겨 오류만 보인다. 그 안에 끝내려고 제한을 둔다.
 const UPLOAD_ANALYZE_BUDGET_MS = 80_000;
 const OVERLAY_CLEAN_DEADLINE_MS = 55_000;
+// 글자 지우기에서 못 지우고 남긴 영역이 이미지의 이 비율을 넘으면: 최종 결과로는 쓰지 않고(LEFTOVER_TEXT_MAX), 올린 사진은 "글자 위주"로 표시해 상품 사진으로 안 쓴다(LEFTOVER_SOURCE_MAX)
+const LEFTOVER_SOURCE_MAX = 0.05;
 
 async function uploadAndAnalyze(
   supabase: ReturnType<typeof createClient>,
@@ -890,7 +906,7 @@ async function uploadAndAnalyze(
 
   // 글자·그래픽이 대부분인 이미지는 사진으로 못 쓴다 (분석이 실패했어도 표시해서 넘긴다)
   const blankOriginal = await isMostlyBlank(buffer);
-  if (blankOriginal || (cleanRes.status === 'fulfilled' && cleanRes.value.textHeavy)) {
+  if (blankOriginal || (cleanRes.status === 'fulfilled' && (cleanRes.value.textHeavy || cleanRes.value.leftover > LEFTOVER_SOURCE_MAX))) {
     analysis = {
       ...(analysis ?? { role: 'other', description: '', koreanTexts: [], facts: [], colorsShown: [], sizeChart: null, sizesMentioned: [] }),
       textHeavy: true,

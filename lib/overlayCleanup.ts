@@ -287,7 +287,8 @@ export async function diffusionPatch(
 
 // 영역(px)을 주변 색을 이어서 부드럽게 채워 지운다(diffusionPatch). 가장자리는 부드럽게 섞는다.
 // 영역이 이미지의 큰 부분을 차지하면 건드리지 않는다.
-export async function inpaintRects(buffer: Buffer, rects: PxRect[]): Promise<Buffer> {
+// stats.skippedArea: 크기·경계 조건 때문에 채우지 못하고 그대로 둔 영역의 넓이(px) - 글자가 남았다는 뜻
+export async function inpaintRects(buffer: Buffer, rects: PxRect[], stats?: { skippedArea: number }): Promise<Buffer> {
   const meta = await sharp(buffer).metadata();
   const W = meta.width || 0;
   const H = meta.height || 0;
@@ -318,12 +319,14 @@ export async function inpaintRects(buffer: Buffer, rects: PxRect[]): Promise<Buf
     // 그래서 주변 색을 안쪽으로 부드럽게 이어 채운다(새로운 물체가 생기지 않는다).
     if (t.w * t.h > W * H * BLUR_MAX_AREA) {
       // 큰 영역을 채우면 상품 위에 흐린 덩어리가 생긴다. 글자가 조금 남는 게 낫다.
+      if (stats) stats.skippedArea += t.w * t.h;
       continue;
     }
     let patch: Buffer;
     try {
       patch = await diffusionPatch(current, W, H, t, true, RING_MAX_EDGE_FRACTION);
     } catch {
+      if (stats) stats.skippedArea += t.w * t.h;
       continue; // 못 채우면 그 영역은 손대지 않는다
     }
 
@@ -355,11 +358,12 @@ export async function removeOverlays(
   mimeType: string,
   detect: DetectRegions = detectOverlayRegionsTiled,
   opts: { deadlineMs?: number } = {}
-): Promise<{ buffer: Buffer; mimeType: string; removed: number; error: string | null; coverage: number; textHeavy: boolean }> {
+): Promise<{ buffer: Buffer; mimeType: string; removed: number; error: string | null; coverage: number; textHeavy: boolean; leftover: number }> {
   let current = buffer;
   let currentMime = mimeType;
   let removed = 0;
   let coverage = 0;
+  let leftover = 0; // 찾았지만 못 지우고 남긴 글자·그래픽 영역이 이미지에서 차지하는 비율 (0~1)
   const startedAt = Date.now();
   const deadlineAt = opts.deadlineMs ? startedAt + opts.deadlineMs : Infinity;
   try {
@@ -398,20 +402,22 @@ export async function removeOverlays(
         coverage = Math.min(1, mergeRects(rects, 0).reduce((s, r) => s + r.w * r.h, 0) / (W * H));
         if (coverage > TEXT_HEAVY_COVERAGE) {
           // 글자 위주 이미지: 지우면 내용이 사라지므로 손대지 않고 호출한 쪽이 판단하게 한다
-          return { buffer, mimeType, removed: 0, error: null, coverage, textHeavy: true };
+          return { buffer, mimeType, removed: 0, error: null, coverage, textHeavy: true, leftover: coverage };
         }
       }
-      current = await inpaintRects(current, rects);
+      const stats = { skippedArea: 0 };
+      current = await inpaintRects(current, rects, stats);
+      leftover = Math.max(leftover, Math.min(1, stats.skippedArea / (W * H)));
       currentMime = 'image/jpeg';
       removed += regions.length;
     }
     // 지우고 났더니 흰 바탕에 선만 남았다면 글자·그림 위주 이미지다: 지운 결과를 버리고 알린다
     if (removed > 0 && (await isMostlyBlank(current)) && !(await isMostlyBlank(buffer))) {
-      return { buffer, mimeType, removed: 0, error: null, coverage: Math.max(coverage, TEXT_HEAVY_COVERAGE), textHeavy: true };
+      return { buffer, mimeType, removed: 0, error: null, coverage: Math.max(coverage, TEXT_HEAVY_COVERAGE), textHeavy: true, leftover: Math.max(coverage, TEXT_HEAVY_COVERAGE) };
     }
-    return { buffer: current, mimeType: currentMime, removed, error: null, coverage, textHeavy: false };
+    return { buffer: current, mimeType: currentMime, removed, error: null, coverage, textHeavy: false, leftover };
   } catch (e: any) {
     console.error('[overlayCleanup] 글자/아이콘 제거 실패 - 원본 그대로 사용:', e?.message || e);
-    return { buffer, mimeType, removed: 0, error: e?.message || String(e), coverage: 0, textHeavy: false };
+    return { buffer, mimeType, removed: 0, error: e?.message || String(e), coverage: 0, textHeavy: false, leftover: 0 };
   }
 }
