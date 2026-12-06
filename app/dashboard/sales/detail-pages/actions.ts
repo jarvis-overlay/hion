@@ -257,6 +257,7 @@ export async function addSection(
 
   return runGeneration(supabase, sectionId, projectId, input, productImage, null, {
     skipReference: formData.get('skipReference') === '1',
+    originalPhoto: formData.get('originalPhoto') === '1',
   });
 }
 
@@ -344,7 +345,7 @@ export async function retrySection(
     layoutStyle: (section.layout_style as DetailSectionLayout) || 'white',
     theme: (section.theme as DetailSectionTheme) || 'dark',
   };
-  return runGeneration(supabase, sectionId, section.project_id, input, productImage);
+  return runGeneration(supabase, sectionId, section.project_id, input, productImage, null, { originalPhoto: true });
 }
 
 // reuseBackground가 있으면 AI 배경 생성을 건너뛰고 그 사진 위에 문구만 다시
@@ -359,11 +360,23 @@ async function runGeneration(
   input: DetailSectionInput,
   productImage: { buffer: Buffer; mimeType: string } | null,
   reuseBackground: Buffer | null = null,
-  options: { skipReference?: boolean } = {}
+  options: { skipReference?: boolean; originalPhoto?: boolean } = {}
 ): Promise<{ error: string } | { success: true; url: string }> {
   try {
     let background = reuseBackground;
     let verifyNote: string | null = null;
+    // 원본 사진 그대로 쓰는 방식(한 번에 만들기·다시 생성): AI가 상품을 다시 그리면 모양이 바뀌어서(실측) 판매 상품과 달라지고,
+    // 장면마다 AI 생성+검사가 100초를 넘겨 실패하는 일이 잦았다. 글자는 사진을 올릴 때 이미 지웠으므로 여기서는 합성만 한다.
+    if (options.originalPhoto && productImage && (input.layoutStyle || 'white') !== 'typography' && !background) {
+      if (await isMostlyBlank(productImage.buffer)) {
+        throw new Error('상품 사진에 보여줄 내용이 거의 없어요 (글자·선만 있는 사진). 다른 사진으로 바꿔주세요.');
+      }
+      background = await sharp(productImage.buffer).rotate().jpeg({ quality: 92 }).toBuffer();
+      const { error: bgErr } = await supabase.storage
+        .from(BUCKET)
+        .upload(bgPathOf(projectId, sectionId), background, { contentType: 'image/jpeg', upsert: true });
+      if (bgErr) console.error('[detail-pages] 배경 보관 실패:', bgErr.message);
+    }
     if ((input.layoutStyle || 'white') !== 'typography' && !background) {
       // "요즘 잘 팔리는 상품" 참고 - 프로젝트에 카테고리를 입력해둔
       // 경우에만 쿠팡 경쟁 상품 사진을 같이 넣어서 스타일 참고를 시킨다.
@@ -850,7 +863,7 @@ export type UploadedSource =
 const UPLOAD_ANALYZE_BUDGET_MS = 80_000;
 const OVERLAY_CLEAN_DEADLINE_MS = 55_000;
 // 글자 지우기에서 못 지우고 남긴 영역이 이미지의 이 비율을 넘으면: 최종 결과로는 쓰지 않고(LEFTOVER_TEXT_MAX), 올린 사진은 "글자 위주"로 표시해 상품 사진으로 안 쓴다(LEFTOVER_SOURCE_MAX)
-const LEFTOVER_SOURCE_MAX = 0.05;
+const LEFTOVER_SOURCE_MAX = 0.02;
 
 async function uploadAndAnalyze(
   supabase: ReturnType<typeof createClient>,
@@ -1231,6 +1244,7 @@ async function generatePlannedSectionOne(
   fd.set('theme', template.theme);
   if (template.needsPhoto && sourceUrl) fd.set('imageUrl', sourceUrl);
   fd.set('skipReference', '1');
+  fd.set('originalPhoto', '1');
   return addSection(projectId, position, fd);
 }
 
