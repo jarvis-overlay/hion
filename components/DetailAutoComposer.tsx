@@ -204,10 +204,15 @@ export default function DetailAutoComposer({ project, sectionCount }: { project:
     }
     setFlowBusy(true);
     setFlowMsg(null);
-    const res = await learnDetailFlowNow(category.trim(), force);
+    let res: Awaited<ReturnType<typeof learnDetailFlowNow>> | undefined;
+    try {
+      res = await learnDetailFlowNow(category.trim(), force);
+    } catch (e: any) {
+      res = { error: e?.message || '요청이 실패했어요.' };
+    }
     setFlowBusy(false);
     if (!res || 'error' in res) {
-      setFlowMsg(res?.error ?? '요청이 실패했어요. 다시 시도해주세요.');
+      setFlowMsg(res?.error ?? '서버가 시간 안에 올바른 응답을 주지 않았어요 (배포 중이거나 서버가 느린 경우예요). 잠시 뒤 새로고침 후 다시 눌러보세요.');
       return;
     }
     setFlow(res.flow);
@@ -652,7 +657,7 @@ export default function DetailAutoComposer({ project, sectionCount }: { project:
             disabled={flowBusy || busy}
             className="text-accent font-semibold disabled:opacity-50"
           >
-            {flowBusy ? '분석 중... (1~2분 걸려요)' : flow ? '다시 학습' : '미리 확인하기'}
+            {flowBusy ? '분석 중... (보통 1분 안팎)' : flow ? '다시 학습' : '미리 확인하기'}
           </button>
         </div>
         {flow ? (
@@ -662,6 +667,7 @@ export default function DetailAutoComposer({ project, sectionCount }: { project:
                 {flow.analysis.detailImages > 0
                   ? `분석 범위: 대표 이미지 ${flow.analysis.mainImages}장 + 상세 설명 이미지 ${flow.analysis.detailImages}장`
                   : `분석 범위: 대표 이미지 ${flow.analysis.mainImages}장만 (상세 설명 이미지는 읽지 못했어요 - 흐름은 추정이에요)`}
+                {flow.analysis.detailImages === 0 && flow.analysis.detailNote ? ` ${flow.analysis.detailNote}` : ''}
               </p>
             )}
             <p className="text-inkSoft leading-relaxed">{flow.summary}</p>

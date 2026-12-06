@@ -370,14 +370,30 @@ export async function fetchCoupangGalleryImageUrls(productUrl: string, limit = 8
 // 봐야 한다. 갤러리 썸네일(/thumbnails/remote/)과 달리 판매자가 올린 원본 이미지
 // 경로(vendor_inventory 등)를 쓴다. 실제 쿠팡 페이지로 검증한 파서가 아니라서 못 읽으면
 // 빈 배열을 돌려주고, 호출한 쪽이 다른 이미지로 대체한다.
-export function extractCoupangDetailImageUrls(markdown: string, limit = 10): string[] {
+// diag를 주면 "이미지 주소를 몇 개 봤고 어떤 형태였는지"를 채워준다 (상세 이미지를 못 찾을 때 화면에 원인 단서를 보이려고)
+export function extractCoupangDetailImageUrls(
+  markdown: string,
+  limit = 10,
+  diag?: { total: number; samples: string[] }
+): string[] {
   const re = /(?:https?:)?\/\/[a-z0-9.-]*coupangcdn\.com\/[^\s)\]"'<>\\]+?\.(?:jpe?g|png|webp)/gi;
   const seen = new Set<string>();
   const out: string[] = [];
   for (const m of markdown.matchAll(re)) {
     let u = m[0];
     if (u.startsWith('//')) u = `https:${u}`;
-    if (/\/thumbnails\/remote\//.test(u)) continue; // 갤러리/추천 썸네일
+    if (diag) {
+      diag.total++;
+      const sample = u.replace(/^https:\/\//, '').split('?')[0].replace(/[^/]+$/, '…');
+      if (diag.samples.length < 3 && !diag.samples.includes(sample)) diag.samples.push(sample);
+    }
+    // 갤러리/추천 썸네일은 건너뛴다. 단, 판매자 상세 이미지 경로(vendor_inventory 등)이고 작은 썸네일이 아니면 상세 이미지로 본다
+    // (예전엔 /thumbnails/remote/ 주소를 전부 버렸는데, 상세 이미지도 이 형태로 올 수 있다)
+    if (/\/thumbnails\/remote\//.test(u)) {
+      const size = u.match(/\/thumbnails\/remote\/(?:q\d+\/)?(\d+)x\d+ex\//);
+      const isVendorPath = /\/image\/(?:vendor_inventory|vendoritem|landing|content)/.test(u);
+      if (!isVendorPath || (size && Number(size[1]) < 300)) continue;
+    }
     if (/(?:icon|badge|logo|sprite|banner|rocket)/i.test(u)) continue;
     if (!/\/image\/(?:vendor_inventory|product|retail\/images|landing|content)\b|vendor_inventory|\/vendoritem\//.test(u)) continue;
     const key = u.split('/image/')[1] || u;
@@ -389,9 +405,13 @@ export function extractCoupangDetailImageUrls(markdown: string, limit = 10): str
   return out;
 }
 
-export async function fetchCoupangDetailImageUrls(productUrl: string, limit = 10): Promise<string[]> {
+export async function fetchCoupangDetailImageUrls(
+  productUrl: string,
+  limit = 10,
+  diag?: { total: number; samples: string[] }
+): Promise<string[]> {
   const md = await unlockerMarkdown(productUrl, { country: 'kr', timeoutMs: 45000, retries: 1 });
-  return extractCoupangDetailImageUrls(md, limit);
+  return extractCoupangDetailImageUrls(md, limit, diag);
 }
 
 // ---------------------------------------------------------------------------

@@ -59,7 +59,7 @@ export async function fetchImageFromUrl(url: string): Promise<{ buffer: Buffer; 
   let res: Response;
   if (url.startsWith('//')) url = `https:${url}`; // 쿠팡 등은 https:를 뺀 주소로 주는 일이 많다
   try {
-    res = await fetch(url);
+    res = await fetch(url, { signal: AbortSignal.timeout(20_000) }); // 응답 없이 멈춘 주소가 전체를 붙잡지 않게
   } catch (e: any) {
     throw new Error(`이미지 URL에 접속하지 못했어요: ${e?.message || String(e)}`);
   }

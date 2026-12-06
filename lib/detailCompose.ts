@@ -27,7 +27,7 @@ function parseJsonObject(text: string): any {
   return JSON.parse(jsonText);
 }
 
-async function geminiVision(parts: Record<string, unknown>[]): Promise<string> {
+async function geminiVision(parts: Record<string, unknown>[], timeoutMs = 90_000): Promise<string> {
   const apiKey = requireEnv('GEMINI_API_KEY');
   // 응답 없이 멈춘 요청이 화면의 "분석 중..."을 끝없이 붙잡지 않게 시간 제한을 둔다
   let res: Response;
@@ -39,7 +39,7 @@ async function geminiVision(parts: Record<string, unknown>[]): Promise<string> {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ contents: [{ parts }] }),
-        signal: AbortSignal.timeout(90_000),
+        signal: AbortSignal.timeout(timeoutMs),
       }
     );
     json = await res.json();
@@ -108,7 +108,7 @@ export interface DetailFlowBrief {
   sellingPoints: string[];
   flow: DetailFlowStep[];
   visual?: DetailVisualStyle;
-  analysis?: { products: number; detailImages: number; mainImages: number };
+  analysis?: { products: number; detailImages: number; mainImages: number; detailNote?: string };
 }
 
 // 카테고리를 안 정했거나 쿠팡 학습에 실패했을 때 쓰는 일반적인 흐름 (쿠팡 참고 아님)
@@ -174,35 +174,62 @@ export async function learnDetailFlow(category: string): Promise<DetailFlowBrief
   const q = category.trim();
   if (!q) throw new Error('카테고리/검색어를 먼저 입력해주세요.');
 
-  const bestsellers = await fetchCoupangBestsellers(q, 10, { budgetMs: 60_000 });
+  // 이 함수는 Cloudflare 제한(100초) 안에 끝나야 한다. 넘으면 서버는 계속 일해도 화면에는 "요청이 실패했어요"만 뜬다.
+  // 그래서 단계마다 시간을 정해 두고, 못 끝낸 단계는 포기하고 가진 것으로 분석한다.
+  const t0 = Date.now();
+  const TOTAL_MS = 88_000;
+  const withTimeout = <T,>(p: Promise<T>, ms: number, msg: string): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(msg)), ms);
+    });
+    return Promise.race([p, timeout]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  };
+
+  const bestsellers = await withTimeout(
+    fetchCoupangBestsellers(q, 10, { budgetMs: 20_000 }),
+    35_000,
+    '쿠팡 검색이 너무 오래 걸려서 멈췄어요. 잠시 뒤 다시 눌러보세요.'
+  );
   const mainCandidates = bestsellers.filter((b) => b.imageUrl).slice(0, 4);
   if (mainCandidates.length < 2) {
     throw new Error(`"${q}" 인기상품을 충분히 찾지 못했어요. 카테고리/검색어를 바꿔보세요.`);
   }
 
-  const done: { b: (typeof bestsellers)[number]; urls: string[] }[] = [];
-  const tasks = bestsellers.slice(0, 3).map(async (b) => {
-    try {
-      done.push({ b, urls: (await fetchCoupangDetailImageUrls(b.url, 8)).slice(0, 6) });
-    } catch (e) {
-      console.error('[detailCompose] 상세 이미지 조회 실패:', b.url, e);
-    }
-  });
-  await Promise.race([Promise.all(tasks), new Promise<void>((r) => setTimeout(r, 80_000))]);
-
   let firstDownloadError = '';
+  // 분석에 쓰는 사진은 가로 640px로 줄여서 보낸다 (원본이 크면 AI 응답이 느려져 시간 안에 못 끝난다)
   const dl = async (url: string) => {
     try {
-      return await fetchImageFromUrl(url);
+      const img = await fetchImageFromUrl(url);
+      try {
+        const small = await sharp(img.buffer).resize({ width: 640, withoutEnlargement: true }).jpeg({ quality: 75 }).toBuffer();
+        return { buffer: small, mimeType: 'image/jpeg' };
+      } catch {
+        return img;
+      }
     } catch (e: any) {
       if (!firstDownloadError) firstDownloadError = e?.message || String(e);
       console.error('[detailCompose] 이미지 내려받기 실패:', url, e?.message || e);
       return null;
     }
   };
-  const mains = (await Promise.all(mainCandidates.map(async (b) => ({ b, img: await dl(b.imageUrl!) })))).filter(
-    (x): x is { b: typeof x.b; img: NonNullable<typeof x.img> } => x.img !== null
-  );
+
+  // 대표 이미지 내려받기와 상세 설명 이미지 주소 조회를 동시에 한다
+  const done: { b: (typeof bestsellers)[number]; urls: string[] }[] = [];
+  const diag = { total: 0, samples: [] as string[] };
+  const detailTasks = bestsellers.slice(0, 3).map(async (b) => {
+    try {
+      done.push({ b, urls: (await fetchCoupangDetailImageUrls(b.url, 8, diag)).slice(0, 4) });
+    } catch (e) {
+      console.error('[detailCompose] 상세 이미지 조회 실패:', b.url, e);
+    }
+  });
+  const detailUrlsDone = Promise.race([Promise.all(detailTasks), new Promise<void>((r) => setTimeout(r, 32_000))]);
+  const mainsPromise = Promise.all(mainCandidates.map(async (b) => ({ b, img: await dl(b.imageUrl!) })));
+  const [, mainsRaw] = await Promise.all([detailUrlsDone, mainsPromise]);
+  const mains = mainsRaw.filter((x): x is { b: typeof x.b; img: NonNullable<typeof x.img> } => x.img !== null);
   const details = (
     await Promise.all(
       done.map(async ({ b, urls }) => ({
@@ -218,7 +245,13 @@ export async function learnDetailFlow(category: string): Promise<DetailFlowBrief
       `쿠팡 인기상품은 찾았지만 사진을 내려받지 못해서 흐름을 학습하지 못했어요.${firstDownloadError ? ` (${firstDownloadError})` : ''} 잠시 뒤 다시 눌러보세요.`
     );
   }
-
+  // 상세 이미지를 못 찾았을 때 화면에 보일 단서 (실제 쿠팡 응답 형태를 이 PC에서는 못 봐서, 서버가 본 걸 알려준다)
+  const detailNoteText =
+    detailCount === 0
+      ? done.length === 0
+        ? '상품 페이지를 시간 안에 읽지 못했어요 (쿠팡 차단/지연 가능).'
+        : `상품 페이지 ${done.length}개에서 이미지 주소 ${diag.total}개를 봤지만 상세 설명 이미지로 인정된 건 없어요${diag.samples.length ? ` (주소 예: ${diag.samples.join(' , ')})` : ''}.`
+      : undefined;
   const detailNote = details.length
     ? `이어서 상위 상품 ${details.length}개의 "상세 설명 이미지"가 상품별로, 페이지에 나오는 **위에서 아래 순서 그대로** 첨부돼 있습니다:\n${details
         .map((d) => `- ${d.b.name}: ${d.imgs.length}장`)
@@ -248,7 +281,7 @@ ${detailNote}
     for (const img of d.imgs) parts.push({ inlineData: { mimeType: img.mimeType, data: img.buffer.toString('base64') } });
   }
 
-  const text = await geminiVision(parts);
+  const text = await geminiVision(parts, Math.max(20_000, TOTAL_MS - (Date.now() - t0)));
   let raw: any;
   try {
     raw = parseJsonObject(text);
@@ -257,7 +290,7 @@ ${detailNote}
     throw new Error('쿠팡 상세페이지 구성 분석 결과를 해석하지 못했어요. 잠시 후 다시 시도해주세요.');
   }
   const brief = normalizeFlow(raw);
-  brief.analysis = { products: details.length, detailImages: detailCount, mainImages: mains.length };
+  brief.analysis = { products: details.length, detailImages: detailCount, mainImages: mains.length, ...(detailNoteText ? { detailNote: detailNoteText } : {}) };
   return brief;
 }
 
