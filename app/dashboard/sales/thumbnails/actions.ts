@@ -546,6 +546,7 @@ async function runUseMainGeneration(
         hint: [(spec.scene.hint || '').slice(0, 300), (spec.note || '').slice(-300)].filter((s) => s.trim()).join('\n') || null,
         // 상품 특징 메모와 사용자가 알려준 부품 개수(facts)도 생성·검사에 반영한다 (예: "칸막이 2개")
         productNote: spec.productNote || null,
+        allowBody: spec.allowBody === true,
         facts: spec.facts,
         deadlineAt,
         // 패키지(세트) 사용 장면이면 그려진 상품 개수를 구성 수량과 맞춘다 (못 맞추면 원본 대체 없이 오류)
@@ -1095,6 +1096,8 @@ export async function generateThumbnailBatch(
     ...(productName ? { productName } : {}),
     // 상품 특징 메모(예: "칸막이 2개")를 사용 장면 생성·검사에도 반영한다 (예전엔 추가 이미지 경로에서만 쓰였다)
     ...(productNote ? { productNote } : {}),
+    // 화면에서 "사람이 착용한 모습" 연출을 골랐을 때 (사용 장면에서만 의미가 있다)
+    ...(formData.get('allowBody') === '1' && makeUseMain ? { allowBody: true } : {}),
   };
   let sceneSkipped = 0;
   let useSkipped = 0;
@@ -1887,7 +1890,7 @@ export async function editThumbnailImage(
         parts,
         startedAt,
         classify: (ins, p) => classifyUseEdit(ins, p),
-        edit: (a) => editUseSceneImage({ current: cur, original: src, instruction: prompt, parts: a.parts, intent: a.intent, fixNote: a.fixNote }),
+        edit: (a) => editUseSceneImage({ current: cur, original: src, instruction: prompt, parts: a.parts, intent: a.intent, fixNote: a.fixNote, allowBody: useSpec.allowBody === true }),
         verify: (buf, p) => verifyProductMatch(src, buf, { productHint, sceneUse: true, parts: p }),
       });
       if (r.status === 'rejected') return { error: r.message };

@@ -188,6 +188,8 @@ export interface UseMainSpec {
   facts?: PartFact[];
   // 패키지(세트) 사용 장면: 장면에 그려져야 하는 판매 상품 개수 (패키지 구성 수량의 합). 있으면 개수를 검사하고, 못 맞추면 원본 대체 없이 실패 처리한다
   packageUnits?: number;
+  // "사람이 착용한 모습" 연출: 사람(얼굴 없이)이 상품을 착용·사용하는 모습을 그리게 허용
+  allowBody?: boolean;
   // 말로 수정한 횟수 (많이 쌓이면 상품이 점점 달라질 수 있어 안내)
   editCount?: number;
   // 마지막 생성/수정에서 읽은 부품 명세 (수정 때 같은 명세로 검사하려고 보관)
@@ -208,6 +210,7 @@ export function readUseMainSpec(styleSpec: unknown): UseMainSpec | null {
   const ec = typeof s.editCount === 'number' ? s.editCount : Number(s.editCount);
   const editCount = Number.isInteger(ec) && ec > 0 ? Math.min(ec, 99) : 0;
   const parts = normalizePartsSpec(s.parts);
+  const allowBody = s.allowBody === true;
   const pu = typeof s.packageUnits === 'number' ? s.packageUnits : Number(s.packageUnits);
   const packageUnits = Number.isInteger(pu) && pu >= 2 && pu <= 20 ? pu : 0;
   return {
@@ -219,6 +222,7 @@ export function readUseMainSpec(styleSpec: unknown): UseMainSpec | null {
     ...(facts.length > 0 ? { facts } : {}),
     ...(editCount > 0 ? { editCount } : {}),
     ...(packageUnits > 0 ? { packageUnits } : {}),
+    ...(allowBody ? { allowBody } : {}),
     ...(parts ? { parts } : {}),
   };
 }

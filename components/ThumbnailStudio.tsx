@@ -31,6 +31,8 @@ import {
   type BadgeShape,
   type BadgeColor,
 } from '@/lib/packageTemplates';
+import { packageLabel } from '@/lib/thumbnailPackage';
+import { MAIN_SCENE_STYLES } from '@/lib/sceneStyles';
 
 // 썸네일은 상세페이지 섹션과 달리 그 자체가 결과물이라 "좀 크게 보여야
 // 한다"는 요청으로 큼직하게(288px) 보여준다.
@@ -761,6 +763,10 @@ function ProjectEditor({
   // 대표 이미지 종류: 누끼(흰 배경, 광고용, 기본) / 연출샷(일반 판매용, AI가 배경만 만들고 상품은 원본 그대로) / 둘 다
   // 사용 장면(use): AI가 사진을 참고해 상품 여러 개 + 소품까지 장면 전체를 그림 (단독 선택, 패키지(세트)는 구성 수량대로 그렸는지 개수 검사)
   const [mainMode, setMainMode] = useState<'cutout' | 'scene' | 'both' | 'use'>('cutout');
+  // "사람이 착용한 모습" 연출 (사용 장면에서만 의미가 있다. 얼굴은 그리지 않는다)
+  const [allowBody, setAllowBody] = useState(false);
+  // 일괄 생성이 여러 요청으로 나뉘어 돌 때 지금 어디까지 왔는지
+  const [batchProgress, setBatchProgress] = useState('');
   // 장면을 AI가 학습한 스타일/기본 구성에 맡기지 않고 직접 입력하고 싶을 때
   // ("추가 이미지에다가 프롬프트를 내가 입력할 수 있어야해"라는 요청으로 추가) -
   // 입력하면 모든 추가 이미지가 이 장면 하나로 만들어진다.
@@ -926,78 +932,184 @@ function ProjectEditor({
     });
   }
 
+  // 요청 하나가 100초를 넘으면 Cloudflare가 연결을 끊어서 결과가 오지 않고(화면엔 "요청이 실패했어요"), 서버가 만들던 이미지도 안 보였다.
+  // 그래서 색상별 대표 → 패키지 대표 → 추가 이미지 순으로 작은 요청 여러 개로 나눠 보낸다(각 요청이 100초 안에 끝나게).
+  // 어느 한 단계가 실패해도 나머지는 계속 만들고, 실패한 단계는 안내에 따로 적는다.
   function handleBatchGenerate() {
-    if (batchFiles.length === 0 && !batchUrl.trim()) return;
+    if (!hasPhoto || noOutput) return;
     savedForm.snapshot();
     setError(null);
     setBatchResult(null);
     setBatchNotes([]);
-    const fd = new FormData();
-    if (batchFiles.length > 0) {
-      // 색상 라벨이 같은 사진끼리 서버에서 그룹으로 묶여서, 같은 라벨
-      // 중 먼저 온 사진이 그 색상의 메인이 된다. 새로 올린 사진은 파일로, 이전에 올린 사진을
-      // 고른 칸은 행 id로 보내고, 고른 순서는 photoOrder('f'=파일, 's'=저장된 사진)로 알려준다.
-      const order: ('f' | 's')[] = [];
-      const savedPhotos: { id: string; colorLabel: string }[] = [];
-      batchFiles.forEach((f, i) => {
-        const savedId = batchSavedIds[i];
-        if (savedId) {
-          order.push('s');
-          savedPhotos.push({ id: savedId, colorLabel: (batchColorLabels[i] || '').trim() });
-        } else {
-          order.push('f');
-          fd.append('images', f);
-          fd.append('colorLabels', batchColorLabels[i] || '');
-        }
+    setBatchProgress('');
+
+    // 색상 라벨이 같은 사진끼리 서버에서 그룹으로 묶여서, 같은 라벨 중 먼저 온 사진이 그 색상의 메인이 된다.
+    const photoIdxFor = (key: string): number[] | null =>
+      batchFiles.length === 0 ? null : batchFiles.map((_, i) => i).filter((i) => (batchColorLabels[i] || '').trim() === key);
+    // 대표가 누끼뿐이면 스타일(인기상품·참고 이미지 분석)은 대표 만들기에 필요 없다. 참고 이미지 분석은 첫 요청에서만 하고
+    // 그 결과(referenceBrief)를 추가 이미지 단계에 넘긴다.
+    const needRefAnalysis = referenceFiles.length > 0 && colorAddCount + pkgAddCount > 0;
+    const skipFor = (isFirst: boolean) => mainMode === 'cutout' && !(isFirst && needRefAnalysis);
+    const makeForm = (photoIdx: number[] | null, isFirst: boolean): FormData => {
+      const fd = new FormData();
+      if (batchFiles.length > 0) {
+        // 새로 올린 사진은 파일로, 이전에 올린 사진을 고른 칸은 행 id로 보내고, 고른 순서는 photoOrder('f'=파일, 's'=저장된 사진)로 알린다.
+        const order: ('f' | 's')[] = [];
+        const savedPhotos: { id: string; colorLabel: string }[] = [];
+        batchFiles.forEach((f, i) => {
+          if (photoIdx && !photoIdx.includes(i)) return;
+          const savedId = batchSavedIds[i];
+          if (savedId) {
+            order.push('s');
+            savedPhotos.push({ id: savedId, colorLabel: (batchColorLabels[i] || '').trim() });
+          } else {
+            order.push('f');
+            fd.append('images', f);
+            fd.append('colorLabels', batchColorLabels[i] || '');
+          }
+        });
+        fd.set('photoOrder', JSON.stringify(order));
+        fd.set('savedPhotos', JSON.stringify(savedPhotos));
+      } else {
+        fd.set('imageUrl', batchUrl.trim());
+      }
+      fd.set('category', batchCategory.trim());
+      fd.set('productNote', productNote.trim());
+      fd.set('mainPrompt', mainPrompt.trim());
+      if (stagedMain) fd.set('mainStyle', 'staged');
+      fd.set('mainMode', mainMode);
+      if (allowBody && mainMode === 'use') fd.set('allowBody', '1');
+      if (skipFor(isFirst)) {
+        fd.set('skipStyle', '1');
+      } else if (isFirst && referenceFiles.length > 0) {
+        fd.set('customPrompt', customScenePrompt.trim());
+        referenceFiles.forEach((f) => fd.append('referenceImages', f));
+      }
+      fd.set('additionalCount', '0'); // 추가 이미지는 대표가 만들어진 뒤 따로 만든다
+      return fd;
+    };
+
+    type BatchRes = Awaited<ReturnType<typeof generateThumbnailBatch>>;
+    const steps: { title: string; run: (isFirst: boolean) => Promise<BatchRes> }[] = [];
+    if (!usePackageOnly) {
+      for (const key of batchColorKeys) {
+        steps.push({
+          title: key ? `${key} 대표 이미지` : '대표 이미지',
+          run: (isFirst) => {
+            const fd = makeForm(photoIdxFor(key), isFirst);
+            fd.set('packages', '[]');
+            fd.set('additionalCounts', JSON.stringify({ [key]: 0 }));
+            return generateThumbnailBatch(project.id, fd);
+          },
+        });
+      }
+    }
+    for (const p of validPackages) {
+      const title = packageLabel({ items: p.items, additional: 0, template: p.template, flip: p.flip, badge: !!p.badge });
+      steps.push({
+        title: `${title} 대표 이미지`,
+        run: (isFirst) => {
+          const fd = makeForm(null, isFirst);
+          fd.set('packages', JSON.stringify([{ items: p.items, additional: 0, template: p.template, flip: p.flip, badge: p.badge, badgeShape: p.badgeShape, badgeColor: p.badgeColor }]));
+          fd.set('packageOnly', '1');
+          fd.set('additionalCounts', '{}');
+          return generateThumbnailBatch(project.id, fd);
+        },
       });
-      fd.set('photoOrder', JSON.stringify(order));
-      fd.set('savedPhotos', JSON.stringify(savedPhotos));
-    } else {
-      fd.set('imageUrl', batchUrl.trim());
     }
-    fd.set('category', batchCategory.trim());
-    fd.set('productNote', productNote.trim());
-    fd.set('mainPrompt', mainPrompt.trim());
-    if (stagedMain) fd.set('mainStyle', 'staged');
-    fd.set('mainMode', mainMode);
-    if (skipStyle) {
-      fd.set('skipStyle', '1');
-    } else {
-      fd.set('customPrompt', customScenePrompt.trim());
-      referenceFiles.forEach((f) => fd.append('referenceImages', f));
+
+    // 추가 이미지 작업: 색상별, 패키지별. 한 번에 3장씩 끊어서 요청한다.
+    const addJobs: { title: string; key: string; count: number }[] = [];
+    if (!usePackageOnly) {
+      for (const k of batchColorKeys) if (batchCountOf(k) > 0) addJobs.push({ title: k || '추가 이미지', key: k, count: batchCountOf(k) });
     }
-    fd.set('packages', JSON.stringify(validPackages.map((p) => ({ items: p.items, additional: p.additional, template: p.template, flip: p.flip, badge: p.badge, badgeShape: p.badgeShape, badgeColor: p.badgeColor }))));
-    if (usePackageOnly) fd.set('packageOnly', '1');
-    fd.set('additionalCount', String(DEFAULT_ADDITIONAL));
-    fd.set(
-      'additionalCounts',
-      JSON.stringify(Object.fromEntries(batchColorKeys.map((k) => [k, batchCountOf(k)])))
-    );
+    for (const p of validPackages) {
+      if (p.additional <= 0) continue;
+      // 서버가 만드는 패키지 메인 라벨과 같게 계산한다 (배지는 누끼 메인에만 붙는다)
+      const key = packageLabel({ items: p.items, additional: p.additional, template: p.template, flip: p.flip, badge: !!p.badge && (mainMode === 'cutout' || mainMode === 'both') });
+      addJobs.push({ title: `${key} 추가 이미지`, key, count: p.additional });
+    }
+    const addChunks: { title: string; key: string; n: number }[] = [];
+    for (const j of addJobs) for (let left = j.count; left > 0; left -= 3) addChunks.push({ title: j.title, key: j.key, n: Math.min(3, left) });
+    const totalSteps = steps.length + addChunks.length;
+
     setBusyId('batch');
     startTransition(async () => {
-      const res = await generateThumbnailBatch(project.id, fd);
+      const NO_RESPONSE =
+        '서버 응답이 끝까지 오지 않았어요(오래 걸려 연결이 끊겼을 수 있어요). 이미지가 만들어졌을 수 있으니 화면을 새로고침해서 확인해 주세요.';
+      const notes: string[] = [];
+      const sum = { mainOk: 0, mainTotal: 0, pkgOk: 0, pkgTotal: 0, addOk: 0, addTotal: 0 };
+      let refBrief: any = null;
+      let style: { kind: string; count: number; galleryImages: number | null } | null = null;
+      let anyOk = false;
+      let step = 0;
+
+      for (let i = 0; i < steps.length; i++) {
+        step++;
+        setBatchProgress(`(${step}/${totalSteps}) ${steps[i].title} 만드는 중...`);
+        let res: BatchRes | undefined;
+        try {
+          res = await steps[i].run(i === 0);
+        } catch {
+          res = undefined;
+        }
+        if (!res || 'error' in res) {
+          notes.push(`⚠ ${steps[i].title}: ${res?.error ?? NO_RESPONSE}`);
+          continue;
+        }
+        anyOk = true;
+        sum.mainOk += res.mainOk;
+        sum.mainTotal += res.mainTotal;
+        sum.pkgOk += res.packageOk;
+        sum.pkgTotal += res.packageTotal;
+        notes.push(...res.notes);
+        if (!refBrief && res.referenceBrief) refBrief = res.referenceBrief;
+        if (!style) style = { kind: res.styleKind, count: res.styleSourceCount, galleryImages: res.styleAnalysis ? res.styleAnalysis.galleryImages : null };
+      }
+
+      for (const c of addChunks) {
+        step++;
+        setBatchProgress(`(${step}/${totalSteps}) ${c.title} ${c.n}장 만드는 중...`);
+        let r: Awaited<ReturnType<typeof generateMoreAdditionalImages>> | undefined;
+        try {
+          r = await generateMoreAdditionalImages(project.id, c.key, c.n, productNote.trim(), customScenePrompt.trim(), refBrief ? JSON.stringify(refBrief) : '');
+        } catch {
+          r = undefined;
+        }
+        if (!r || 'error' in r) {
+          sum.addTotal += c.n;
+          notes.push(`⚠ ${c.title} ${c.n}장: ${r?.error ?? NO_RESPONSE}`);
+          continue;
+        }
+        anyOk = true;
+        sum.addOk += r.ok;
+        sum.addTotal += r.total;
+      }
+
+      setBatchProgress('');
       setBusyId(null);
-      if (!res || 'error' in res) {
-        setError(res?.error ?? '요청이 실패했어요. 다시 시도해주세요.');
+      const uniqueNotes = Array.from(new Set(notes));
+      if (!anyOk) {
+        setBatchNotes(uniqueNotes);
+        setError('만들기 요청이 모두 실패했어요. 아래 안내를 확인하고 다시 시도해주세요.');
         return;
       }
-      if (!skipStyle) setReferenceBrief(res.referenceBrief ?? null);
+      if (!skipStyle && refBrief) setReferenceBrief(refBrief);
+      const styleText =
+        skipStyle || sum.addTotal === 0 || !style
+          ? ''
+          : style.kind === 'reference'
+            ? ` (참고 이미지 ${style.count}장을 분석한 스타일 적용)`
+            : style.kind === 'learned'
+              ? ` (쿠팡 인기상품 ${style.count}개 분석${style.galleryImages != null ? ` · 갤러리 이미지 ${style.galleryImages}장` : ''} 스타일 적용)`
+              : ' (범용 기본 구성 - 쿠팡 참고 없음)';
       setBatchResult(
-        `메인 썸네일 ${res.mainOk}/${res.mainTotal}장` +
-          (res.colorGroups > 1 ? ` (색상 ${res.colorGroups}개)` : '') +
-          (res.packageTotal > 0 ? ` · 패키지 ${res.packageOk}/${res.packageTotal}개` : '') +
-          ` · 추가 이미지 ${res.additionalOk}/${res.additionalTotal}장 생성 완료` +
-          (skipStyle
-            ? ''
-            : res.styleKind === 'reference'
-            ? ` (참고 이미지 ${res.styleSourceCount}장을 분석한 스타일 적용)`
-            : res.styleKind === 'learned'
-            ? ` (쿠팡 인기상품 ${res.styleSourceCount}개 분석${
-                res.styleAnalysis ? ` · 갤러리 이미지 ${res.styleAnalysis.galleryImages}장` : ''
-              } 스타일 적용)`
-            : ' (범용 기본 구성 - 쿠팡 참고 없음)')
+        `메인 썸네일 ${sum.mainOk}/${sum.mainTotal}장` +
+          (sum.pkgTotal > 0 ? ` · 패키지 ${sum.pkgOk}/${sum.pkgTotal}개` : '') +
+          (sum.addTotal > 0 ? ` · 추가 이미지 ${sum.addOk}/${sum.addTotal}장` : '') +
+          ` 생성 완료${styleText}`
       );
-      setBatchNotes(res.notes);
+      setBatchNotes(uniqueNotes);
       setBatchFiles([]);
       setBatchPreviews([]);
       setBatchColorLabels([]);
@@ -1393,9 +1505,9 @@ function ProjectEditor({
               {(
                 [
                   { value: 'cutout', label: '누끼 (흰 배경)', desc: '상품만 오려 순백 배경에 올려요. 쿠팡 광고 대표 이미지 규정에 맞아요. (기본)' },
-                  { value: 'scene', label: '연출샷', desc: '상품은 원본 그대로 두고 배경 장면만 AI가 새로 만들어요. 일반 판매용이에요.' },
+                  { value: 'scene', label: '연출샷', desc: '상품은 원본 그대로 두고 배경 장면만 AI가 새로 만들어요. 스튜디오·가구·야외 같은 연출을 골라 쓸 수 있어요. 일반 판매용이에요.' },
                   { value: 'both', label: '누끼 + 연출샷', desc: `${usePackageOnly ? '패키지' : '색상'}마다 누끼 1장과 연출샷 1장을 같이 만들어요.` },
-                  { value: 'use', label: '사용 장면', desc: 'AI가 장면 설명대로 상품이 쓰이는 모습 전체를 그려요. 상품이 원본과 달라질 수 있어 자동 검사하고, 다르면 원본 사진으로 대체해요. 일반 판매용이에요.' },
+                  { value: 'use', label: '사용 장면', desc: 'AI가 장면 설명대로 상품이 쓰이는 모습 전체를 그려요(사람이 착용한 모습 포함). 상품이 원본과 달라질 수 있어 자동 검사하고, 다르면 원본 사진으로 대체해요. 일반 판매용이에요.' },
                 ] as const
               ).map((o) => (
                 <label key={o.value} className="flex items-start gap-2">
@@ -1482,6 +1594,46 @@ function ProjectEditor({
 
           {hasPhoto && (
             <div className="grid gap-1.5">
+            {mainMode !== 'cutout' && (
+              <div className="grid gap-1.5">
+                <span className="text-[11px] font-semibold text-inkSoft">연출 스타일 (고르면 아래 장면 설명에 들어가고, 자유롭게 고쳐 쓸 수 있어요)</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {MAIN_SCENE_STYLES.map((s) => {
+                    const on = mainPrompt.trim() === s.hint;
+                    return (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => {
+                          setMainPrompt(s.hint);
+                          setAllowBody(!!s.body);
+                          if (s.body) setMainMode('use'); // 사람이 착용한 모습은 사용 장면으로만 만들 수 있다
+                        }}
+                        className={`px-2.5 py-1 rounded-full border text-[11px] ${on ? 'bg-ink text-white border-ink font-semibold' : 'border-paperLine bg-white text-ink hover:bg-paper'}`}
+                      >
+                        {s.label}
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMainPrompt('');
+                      setAllowBody(false);
+                    }}
+                    className="px-2.5 py-1 rounded-full border border-dashed border-paperLine text-[11px] text-inkSoft hover:bg-paper"
+                  >
+                    직접 입력
+                  </button>
+                </div>
+                {mainMode === 'use' && (
+                  <label className="flex items-start gap-2 text-[11px] text-inkSoft">
+                    <input type="checkbox" checked={allowBody} onChange={(e) => setAllowBody(e.target.checked)} className="mt-0.5" />
+                    <span>사람이 착용·사용하는 모습 허용 (얼굴은 그리지 않고 목 아래/허리 아래로 잘라요. 누끼는 같이 만들지 않아요)</span>
+                  </label>
+                )}
+              </div>
+            )}
             <label className="grid gap-1 text-[11px] font-semibold text-inkSoft">
               {mainMode === 'cutout'
                 ? '메인 썸네일 프롬프트 (선택 - 메인 썸네일 전체에 적용. 메인은 쿠팡 규정상 흰 배경이라 배경을 바꾸는 요청은 피하세요)'
@@ -1502,10 +1654,20 @@ function ProjectEditor({
                 className="border border-paperLine bg-white px-2 py-1.5 text-xs font-normal text-ink"
               />
             </label>
-              {mainMode !== 'use' && WEARING_WORDS.test(mainPrompt) && (
+              {!(mainMode === 'use' && allowBody) && WEARING_WORDS.test(mainPrompt) && (
                 <p className="text-[11px] text-warn bg-warnBg px-2 py-1.5">
-                  ⚠ 누끼·연출샷은 상품 사진을 그대로 쓰고 사람·모델은 그리지 않도록 되어 있어서, &quot;사람이 신고 있는 모습&quot; 같은 요청은 반영되지 않아요.
-                  그런 모습이 필요하면 위에서 &quot;사용 장면&quot;을 고르고 이 칸(장면 설명)에 적으세요. 다만 상품이 원본과 달라질 수 있어 자동 검사에서 실패할 수 있어요.
+                  ⚠ 지금 방식으로는 사람·모델을 그리지 않아서 &quot;사람이 신고 있는 모습&quot; 같은 요청은 반영되지 않아요.{' '}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMainMode('use');
+                      setAllowBody(true);
+                    }}
+                    className="underline font-semibold"
+                  >
+                    사람이 착용한 모습(사용 장면)으로 만들기
+                  </button>
+                  {' '}- 얼굴은 그리지 않고, 상품이 원본과 다르게 그려지면 자동 검사에서 걸러 원본 사진으로 대체해요.
                 </p>
               )}
             </div>
@@ -1937,8 +2099,9 @@ function ProjectEditor({
             disabled={(isPending && busyId === 'batch') || !hasPhoto || noOutput}
             className="btn-primary px-4 py-2 text-sm font-semibold disabled:opacity-50 justify-self-start"
           >
-            {isPending && busyId === 'batch' ? '생성 중... (시간이 좀 걸려요)' : `이대로 만들기 (총 ${totalCount}장)`}
+            {isPending && busyId === 'batch' ? '생성 중...' : `이대로 만들기 (총 ${totalCount}장)`}
           </button>
+          {batchProgress && <p className="text-xs text-accent font-semibold">{batchProgress} (한 단계에 1~2분 걸릴 수 있어요. 이 화면을 닫지 마세요)</p>}
           {batchResult && <p className="text-[11px] text-accent">{batchResult}</p>}
           {batchNotes.map((n, i) => (
             <p

@@ -583,8 +583,18 @@ export async function overlayThumbnailCopy(
     .toBuffer();
 }
 
-const NO_TEXT_RULE =
-  '**가장 중요한 규칙: 결과 이미지 안에는 그 어떤 문자·숫자·기호·로고·워터마크도 존재하면 안 됩니다.** 한국어든 중국어든 영어든 예외 없습니다. 원본 상품 사진에 박혀 있는 홍보 문구·로고·워터마크·라벨 글씨도 지우고 자연스러운 배경/재질로 채우세요. 문구는 이후 단계에서 별도로 정확한 폰트로 합성합니다. 사람(모델)의 얼굴이나 신체도 그리지 마세요.';
+const NO_TEXT_BASE =
+  '**가장 중요한 규칙: 결과 이미지 안에는 그 어떤 문자·숫자·기호·로고·워터마크도 존재하면 안 됩니다.** 한국어든 중국어든 영어든 예외 없습니다. 원본 상품 사진에 박혀 있는 홍보 문구·로고·워터마크·라벨 글씨도 지우고 자연스러운 배경/재질로 채우세요. 문구는 이후 단계에서 별도로 정확한 폰트로 합성합니다.';
+
+// allowBody=true면 사람이 상품을 착용·사용하는 모습을 허용한다("사람이 착용한 모습" 연출). 얼굴은 항상 그리지 않는다(프레임으로 잘라 화면 밖에 둔다).
+function noTextRule(allowBody?: boolean): string {
+  return `${NO_TEXT_BASE} ${
+    allowBody
+      ? '사람(모델)은 상품을 착용하거나 쓰는 모습으로 등장해도 되지만 **얼굴은 절대 그리지 마세요.** 목 아래(또는 허리 아래)로 프레임을 잘라 얼굴이 화면에 나오지 않게 하세요.'
+      : '사람(모델)의 얼굴이나 신체도 그리지 마세요.'
+  }`;
+}
+const NO_TEXT_RULE = noTextRule(false);
 
 const FIDELITY_RULE =
   '**상품 외형 보존 규칙(필수):** 첨부된 상품 사진 속 상품은 실제 판매할 실물이므로 새로 디자인하거나 단순화하지 말고 사진 속 그 물건을 그대로 옮겨오세요. 바닥의 발받침대·다리, 손잡이, 뚜껑, 표면 질감, 모서리 형태, 비율, 개수, 색상은 하나도 빼거나 바꾸거나 추가하지 마세요. 색상이 여러 개 보여도 첨부 사진의 색상 그대로 쓰세요.';
@@ -783,6 +793,7 @@ export function buildUseScenePrompt(input: {
   productName?: string | null;
   hint?: string | null;
   productNote?: string | null;
+  allowBody?: boolean; // 사람이 착용·사용하는 모습 허용 (얼굴은 제외)
   partsRule: string | null;
   appearanceSpec: string | null;
   fixNote: string | null;
@@ -791,7 +802,7 @@ export function buildUseScenePrompt(input: {
   const name = (input.productName || '').trim().slice(0, 120);
   const note = (input.productNote || '').trim().slice(0, 400);
   const sceneText = hint || `${name || '첨부 사진의 상품'}이(가) 실제로 쓰이는 가장 자연스러운 생활 공간`;
-  return `${input.partsRule ? `${input.partsRule}\n\n` : ''}${NO_TEXT_RULE}
+  return `${input.partsRule ? `${input.partsRule}\n\n` : ''}${noTextRule(input.allowBody)}
 
 ${FIDELITY_RULE}${note ? `\n\n[판매자가 적은 상품 특징 - 반드시 지키세요. 첨부 사진과 다르면 이 메모를 따르세요]\n${note}` : ''}${input.appearanceSpec ? `\n\n[상품 외형 명세 - 결과물 속 상품은 반드시 이 명세와 일치해야 합니다]\n${input.appearanceSpec}` : ''}${input.fixNote ? `\n\n${input.fixNote}` : ''}
 
@@ -813,6 +824,7 @@ async function requestUseScene(input: {
   productName?: string | null;
   hint?: string | null;
   productNote?: string | null;
+  allowBody?: boolean;
   partsRule: string | null;
   appearanceSpec: string | null;
   fixNote: string | null;
@@ -832,6 +844,7 @@ export async function generateUseSceneMainImage(input: {
   productNote?: string | null; // 사용자가 적은 상품 특징 메모 (부품 명세·프롬프트에 반영)
   facts?: PartFact[]; // 사용자가 알려준 원본의 부품 개수 (명세보다 우선)
   deadlineAt?: number; // 이 시각이 지나면 두 번째 생성은 하지 않고 바로 원본 크롭으로 대체
+  allowBody?: boolean; // 사람이 착용·사용하는 모습 허용 (얼굴은 그리지 않음)
   // 패키지(세트) 사용 장면: 원본은 구성 수량대로 담은 합성 사진. 그림 속 판매 상품이 정확히 이 개수여야 하고, 못 맞추면 원본 대체 없이 오류를 던진다
   packageUnits?: number;
 }): Promise<{
@@ -857,6 +870,7 @@ export async function generateUseSceneMainImage(input: {
         productName: input.productName,
         hint: input.hint,
         productNote: input.productNote,
+        allowBody: input.allowBody,
         partsRule,
         appearanceSpec: appearanceText,
         fixNote,
@@ -878,6 +892,7 @@ async function generatePackageUseScene(input: {
   hint?: string | null;
   productNote?: string | null;
   deadlineAt?: number;
+  allowBody?: boolean;
   packageUnits: number;
 }): Promise<{
   buffer: Buffer;
@@ -900,6 +915,7 @@ async function generatePackageUseScene(input: {
         productName: input.productName,
         hint,
         productNote: input.productNote,
+        allowBody: input.allowBody,
         partsRule: unitsRule,
         appearanceSpec: null,
         fixNote,
@@ -983,9 +999,10 @@ export async function editUseSceneImage(input: {
   parts: PartsSpec | null; // facts가 이미 합쳐진 명세
   intent: UseEditIntent;
   fixNote?: string | null;
+  allowBody?: boolean; // "사람이 착용한 모습" 이미지의 수정이면 사람을 지우지 않는다
 }): Promise<Buffer> {
   const rule = buildPartsRule(input.parts);
-  const instruction = `${rule ? `${rule}\n\n` : ''}${NO_TEXT_RULE}
+  const instruction = `${rule ? `${rule}\n\n` : ''}${noTextRule(input.allowBody)}
 
 첨부한 이미지는 두 장입니다. [이미지1]은 수정할 현재 결과, [이미지2]는 실제로 판매하는 상품의 원본 사진으로 상품 외형(모양·색·부품 종류와 개수)의 정답입니다.
 
