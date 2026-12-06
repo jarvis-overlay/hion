@@ -398,7 +398,7 @@ async function runGeneration(
           verify: async (generated) =>
             (await isMostlyBlank(generated))
               ? { ok: false, issues: ['결과가 거의 빈 이미지예요 (상품이 보이지 않음)'], skipped: false }
-              : verifyProductMatch(productImage, generated, { productHint, allowColorChange: !!input.colorPrompt?.trim() }),
+              : verifyProductMatch(productImage, generated, { productHint, allowColorChange: !!input.colorPrompt?.trim(), strict: true }),
           fallback: async () => {
             const clean = await removeOverlays(productImage.buffer, productImage.mimeType);
             return sharp(clean.buffer).jpeg({ quality: 92 }).toBuffer();

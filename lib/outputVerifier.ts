@@ -118,7 +118,7 @@ function partCountJsonFields(parts: PartsSpec): string {
 export async function verifyProductMatch(
   original: { buffer: Buffer; mimeType: string },
   generated: Buffer,
-  ctx: { productHint?: string | null; allowColorChange?: boolean; sceneUse?: boolean; parts?: PartsSpec | null } = {}
+  ctx: { productHint?: string | null; allowColorChange?: boolean; sceneUse?: boolean; parts?: PartsSpec | null; strict?: boolean } = {}
 ): Promise<MatchVerdict> {
   try {
     const apiKey = process.env.GEMINI_API_KEY;
@@ -132,7 +132,11 @@ export async function verifyProductMatch(
 - 부품·디테일: 밴드, 솔기, 주머니, 지퍼, 로고 자리, 개수가 같은가. 특히 원본에 없는 봉제선·솔기·앞 트임(플라이)·가운데 세로선·곡선 박음질이 결과에 새로 생겼거나, 원본에 있는 것이 사라졌으면 sameParts=false (AI가 속옷·의류 앞면에 없는 봉제선을 그려 넣는 일이 잦으니 원단 면을 꼼꼼히 비교)
 - 자연스러움(looksNatural): 두 번째 사진이 그대로 상세페이지에 써도 될 만큼 자연스러운가. 위·아래·가장자리에 정체불명의 상자·도형·떠 있는 물체, 뭉개지거나 녹은 부분, 어색하게 잘리거나 겹친 부분, 흐림 덩어리, 의미 없는 줄·선만 있는 장면이면 false
 문제 삼지 않을 것: 촬영 각도, 배경, 조명, 손·모델·연기·반짝임 같은 연출, 사진 속 글자, 크기.
-애매하면 true로 판단하되, 종류나 실루엣이 다르거나 부자연스러우면 반드시 false입니다.${
+${
+      ctx.strict
+        ? '이번 검사는 엄격 모드입니다: 판매 상품의 구조(칸·칸막이의 유무와 개수, 뚜껑·손잡이·바닥 형태, 가로세로 비율, 모서리 모양)가 원본과 조금이라도 다르면 false입니다. 원본에서 보이지 않던 구조를 추측해서 그려 넣었거나, 원본에 없는 다른 상품(비슷한 다른 수납함·다른 용기)으로 바뀌었으면 sameType 또는 sameParts를 false로 하세요. 애매하면 false로 판단하세요.'
+        : '애매하면 true로 판단하되, 종류나 실루엣이 다르거나 부자연스러우면 반드시 false입니다.'
+    }${
       ctx.sceneUse
         ? ctx.parts
           ? // 부품 명세가 있을 때: "개수 차이 무시"와 "부품 개수 비교"가 부딪치지 않게 대수와 한 대의 구성을 분리해서 말한다

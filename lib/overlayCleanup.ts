@@ -138,8 +138,12 @@ export const detectOverlayRegionsTiled: DetectRegions = async (buffer, mimeType,
   return [...full, ...parts.flat()].slice(0, 40);
 };
 
-// 한 영역을 채워 지우는 한계 (이미지 면적 대비). 넘으면 건드리지 않는다
-const BLUR_MAX_AREA = 0.18;
+// 한 영역을 채워 지우는 한계 (이미지 면적 대비). 넘으면 건드리지 않는다.
+// 0.18이었을 때 상품 위에 큰 흐림 덩어리(모자이크)가 실제로 생겼다(아래 경계선 검사와 함께 줄임).
+const BLUR_MAX_AREA = 0.12;
+// 영역 둘레의 인접 픽셀 색 차이가 이보다 크면 "경계선", 경계선 비율이 아래 값보다 크면 채우지 않는다
+const EDGE_DIFF = 24;
+const RING_MAX_EDGE_FRACTION = 0.1;
 // 글자/그래픽이 이미지의 이만큼 이상을 차지하면 "사진"이 아니라 글자 위주 이미지(정보 이미지)로 본다.
 // 이런 이미지를 지우면 빈 종이에 줄만 남아서(실측) 상품 사진으로 쓸 수 없다.
 export const TEXT_HEAVY_COVERAGE = 0.3;
@@ -190,7 +194,8 @@ export async function diffusionPatch(
   W: number,
   H: number,
   t: { x: number; y: number; w: number; h: number },
-  isRaw = false // true면 image는 W×H RGB 원시 픽셀(디코딩 없이 바로 잘라 쓴다 - 큰 사진에서 영역마다 PNG를 풀면 매우 느리다)
+  isRaw = false, // true면 image는 W×H RGB 원시 픽셀(디코딩 없이 바로 잘라 쓴다 - 큰 사진에서 영역마다 PNG를 풀면 매우 느리다)
+  maxEdgeFraction = Infinity // 영역 둘레에 뚜렷한 경계선(물건 가장자리)이 이 비율보다 많으면 채우지 않고 오류를 던진다
 ): Promise<Buffer> {
   const m = Math.max(6, Math.round(Math.min(t.w, t.h) * 0.25));
   const cx = Math.max(0, t.x - m);
@@ -226,6 +231,29 @@ export async function diffusionPatch(
     }
   }
   if (known === 0) throw new Error('채울 기준 색이 없어요');
+  if (Number.isFinite(maxEdgeFraction)) {
+    // 둘레가 평평한 배경이면 이어 채워도 티가 안 나지만, 물건의 가장자리·라벨이 걸려 있으면 채운 자리가
+    // 흐린 덩어리(모자이크)로 보인다. 그럴 땐 글자가 조금 남는 게 낫다.
+    let pairs = 0;
+    let edges = 0;
+    const diff = (a: number, b: number) =>
+      (Math.abs(data[a * 3] - data[b * 3]) + Math.abs(data[a * 3 + 1] - data[b * 3 + 1]) + Math.abs(data[a * 3 + 2] - data[b * 3 + 2])) / 3;
+    for (let y = 0; y < sh; y++) {
+      for (let x = 0; x < sw; x++) {
+        const i = y * sw + x;
+        if (unknown[i]) continue;
+        if (x < sw - 1 && !unknown[i + 1]) {
+          pairs++;
+          if (diff(i, i + 1) > EDGE_DIFF) edges++;
+        }
+        if (y < sh - 1 && !unknown[i + sw]) {
+          pairs++;
+          if (diff(i, i + sw) > EDGE_DIFF) edges++;
+        }
+      }
+    }
+    if (pairs > 0 && edges / pairs > maxEdgeFraction) throw new Error('주변에 물건 경계가 있어서 채우지 않았어요');
+  }
   const f = new Float32Array(sw * sh * 3);
   for (let i = 0; i < sw * sh; i++) {
     for (let c = 0; c < 3; c++) f[i * 3 + c] = unknown[i] ? sum[c] / known : data[i * 3 + c];
@@ -277,7 +305,7 @@ export async function inpaintRects(buffer: Buffer, rects: PxRect[]): Promise<Buf
       const y2 = Math.min(H, Math.ceil(r.y + r.h + pad));
       return { x, y, w: x2 - x, h: y2 - y };
     }),
-    pad
+    0 // 여백을 붙인 상자끼리 겹칠 때만 합친다 (멀리 떨어진 글자까지 한 덩어리로 묶으면 그 사이의 상품까지 덮는다)
   ).filter((r) => r.w >= 4 && r.h >= 4);
 
   // 작업 이미지는 원시 RGB 픽셀로 들고 간다. 영역마다 전체 사진을 PNG로 인코딩·디코딩하면
@@ -294,7 +322,7 @@ export async function inpaintRects(buffer: Buffer, rects: PxRect[]): Promise<Buf
     }
     let patch: Buffer;
     try {
-      patch = await diffusionPatch(current, W, H, t, true);
+      patch = await diffusionPatch(current, W, H, t, true, RING_MAX_EDGE_FRACTION);
     } catch {
       continue; // 못 채우면 그 영역은 손대지 않는다
     }
