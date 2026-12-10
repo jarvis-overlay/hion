@@ -59,6 +59,21 @@ export const SHIPPING_EXTRA_FEE_PRESETS: ShippingExtraFeePreset[] = [
   { label: '관세사 수임료 (사업자)', amount: 22000 },
 ];
 
+// 쿠팡 로켓 바코드 스티커 부착 비용 - 상품 1개(스티커 1장)당 수수료. 크기는 세 변(가로+세로+높이)의 합으로 나눈다.
+// 소형 99cm 이하 110원 / 중형 100~119cm 165원 / 대형 120cm 이상 220원 (쿠팡 안내 기준). 요율이 바뀌면 여기만 고치면 된다.
+export type BarcodeTierId = 'S' | 'M' | 'L';
+export const BARCODE_TIERS: { id: BarcodeTierId; name: string; rangeText: string; fee: number }[] = [
+  { id: 'S', name: '소형', rangeText: '세 변의 합 99cm 이하', fee: 110 },
+  { id: 'M', name: '중형', rangeText: '세 변의 합 100~119cm', fee: 165 },
+  { id: 'L', name: '대형', rangeText: '세 변의 합 120cm 이상', fee: 220 },
+];
+export function barcodeTierBySum(sumCm: number): BarcodeTierId | null {
+  if (!(sumCm > 0)) return null;
+  if (sumCm < 100) return 'S'; // 99.5cm처럼 소수도 소형 쪽으로 (100 미만)
+  if (sumCm < 120) return 'M';
+  return 'L';
+}
+
 // ---- 해외배송비 계산기의 "개당 금액" 계산 (ShippingCostCalculator와 발주 회차 복사가 같이 쓴다) ----
 export interface ShippingCalcInput {
   mode: 'direct' | 'dims';
@@ -69,6 +84,9 @@ export interface ShippingCalcInput {
   quantity: string;
   extraFees: { label?: string; amount: string; basis: 'total' | 'perUnit' }[];
   taxes?: { on: boolean; dutyRate: string; vatManual: boolean; vat: string; dutyManual: boolean; duty: string };
+  // 로켓 바코드 스티커 자동 계산 (예전에 저장된 값엔 없음 -> 꺼진 것으로 보고 기존 금액을 바꾸지 않는다)
+  // tier 'auto' = 박스 크기(가로+세로+높이)로 소형/중형/대형 판정, 그 외는 직접 지정
+  barcode?: { on: boolean; tier: 'auto' | BarcodeTierId };
 }
 
 // unitCost(개당 매입원가)를 넘기면 관세·부가세 자동 계산 구역이 있는 것으로 본다 (taxes.on이 켜져 있을 때만 합산).
@@ -96,11 +114,28 @@ export function computeShippingPerUnit(calc: ShippingCalcInput, unitCost?: numbe
   const vatValue = taxSupported && taxOn ? (calc.taxes!.vatManual ? Math.max(0, parseFloat(calc.taxes!.vat) || 0) : autoVat) : 0;
   const dutyValue = taxSupported && taxOn ? (calc.taxes!.dutyManual ? Math.max(0, parseFloat(calc.taxes!.duty) || 0) : autoDuty) : 0;
   const taxTotal = vatValue + dutyValue;
-  const shipmentTotal = freight + extrasTotalBasis + taxTotal;
+  // 바코드 스티커: 상품 1개당 스티커 1장 -> 수수료 x 선적 수량. 박스 크기 모드가 아니면 크기를 모르므로 직접 지정해야 한다.
+  const barcodeSumCm =
+    calc.mode === 'dims'
+      ? (parseFloat(calc.length) || 0) + (parseFloat(calc.width) || 0) + (parseFloat(calc.height) || 0)
+      : 0;
+  const barcodeOn = !!calc.barcode?.on;
+  const wantedTier = calc.barcode?.tier ?? 'auto';
+  const barcodeTier: BarcodeTierId | null = !barcodeOn
+    ? null
+    : wantedTier === 'auto'
+      ? calc.mode === 'dims' && (parseFloat(calc.length) || 0) > 0 && (parseFloat(calc.width) || 0) > 0 && (parseFloat(calc.height) || 0) > 0
+        ? barcodeTierBySum(barcodeSumCm)
+        : null
+      : wantedTier;
+  const barcodeUnitFee = barcodeTier ? BARCODE_TIERS.find((t) => t.id === barcodeTier)!.fee : 0;
+  const barcodeTotal = barcodeUnitFee * qty;
+  const shipmentTotal = freight + extrasTotalBasis + taxTotal + barcodeTotal;
   const perUnit = shipmentTotal / qty + extrasPerUnitBasis;
   const grandTotal = shipmentTotal + extrasPerUnitBasis * qty;
   return {
     qty, cbm, freight, extrasTotalBasis, extrasPerUnitBasis, taxSupported, taxBase,
     autoVat, autoDuty, vatValue, dutyValue, taxTotal, shipmentTotal, perUnit, grandTotal,
+    barcodeOn, barcodeTier, barcodeUnitFee, barcodeTotal, barcodeSumCm,
   };
 }

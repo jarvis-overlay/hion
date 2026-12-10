@@ -9,6 +9,8 @@ import {
   LCL_RATE_PER_CBM,
   roundLclCbm,
   SHIPPING_EXTRA_FEE_PRESETS,
+  BARCODE_TIERS,
+  type BarcodeTierId,
 } from '@/lib/shippingCalc';
 
 const fmt = (n: number) => Math.round(n).toLocaleString('ko-KR') + '원';
@@ -45,6 +47,8 @@ export interface ShippingCalcState {
     dutyManual: boolean;
     duty: string;
   };
+  // 로켓 바코드 스티커 자동 계산 (예전에 저장된 값엔 없음 → 꺼진 채로 열어서 기존 금액이 바뀌지 않게 한다)
+  barcode?: { on: boolean; tier: 'auto' | BarcodeTierId };
 }
 
 // 부가서비스 "기본값" - 자주 쓰는 항목 조합(검수·포장·서류비 등)을 이 브라우저에
@@ -162,6 +166,10 @@ export default function ShippingCostCalculator({
   const [dutyManual, setDutyManual] = useState(!!initial?.taxes?.dutyManual);
   const [dutyInput, setDutyInput] = useState(initial?.taxes?.duty || '');
 
+  // 로켓 바코드 스티커 자동 계산. 새 상품은 켜진 채로 시작, 예전에 저장된 계산기(barcode 없음)는 꺼진 채로 연다.
+  const [barcodeOn, setBarcodeOn] = useState(initial ? !!initial.barcode?.on : true);
+  const [barcodeTierSel, setBarcodeTierSel] = useState<'auto' | BarcodeTierId>(initial?.barcode?.tier || 'auto');
+
   const [defaultsCount, setDefaultsCount] = useState(0);
   const [defaultsMsg, setDefaultsMsg] = useState('');
   const defaultsApplied = useRef(false);
@@ -252,13 +260,18 @@ export default function ShippingCostCalculator({
   const {
     qty, cbm, freight, extrasTotalBasis, extrasPerUnitBasis, taxSupported, taxBase,
     autoVat, autoDuty, vatValue, dutyValue, taxTotal, shipmentTotal, perUnit, grandTotal,
+    barcodeTier, barcodeUnitFee, barcodeTotal, barcodeSumCm,
   } = computeShippingPerUnit(
     {
       mode, cbmDirect, length, width, height, quantity, extraFees,
       taxes: { on: taxOn, dutyRate, vatManual, vat: vatInput, dutyManual, duty: dutyInput },
+      barcode: { on: barcodeOn, tier: barcodeTierSel },
     },
     unitCost
   );
+  // 부가서비스에 "로켓 바코드 스티커" 줄을 직접 넣어 둔 경우 - 자동 계산을 켠 채로 두면 이중으로 더해지므로 알려준다
+  const isBarcodeRowLabel = (label: string) => /바코드/.test(label);
+  const dupBarcodeRows = barcodeOn ? extraFees.filter((r) => isBarcodeRowLabel(r.label) && (parseFloat(r.amount) || 0) > 0) : [];
   // 부가서비스에 예전 방식("관·부가세" 같은 이름)으로 직접 넣은 줄 - 자동 계산을 켠 채로 두면 이중으로 더해지므로 알려준다
   const isTaxRowLabel = (label: string) => /관\s*[·.]?\s*부가세|관세|부가세/.test(label);
   const dupTaxRows = taxSupported && taxOn ? extraFees.filter((r) => isTaxRowLabel(r.label)) : [];
@@ -292,7 +305,7 @@ export default function ShippingCostCalculator({
   // 계산기 자체가 접혀있어도(open=false) 이 hidden input은 항상 폼에 남아있어야
   // 다시 열지 않고 그냥 저장해도 입력값이 안 사라진다.
   const hasContent =
-    hasInitial || cbmDirect || length || width || height || weight || extraFees.some((f) => f.amount) || (taxSupported && !taxOn);
+    hasInitial || cbmDirect || length || width || height || weight || extraFees.some((f) => f.amount) || (taxSupported && !taxOn) || !barcodeOn;
   const calcStateHiddenInput = (
     <input
       type="hidden"
@@ -311,6 +324,7 @@ export default function ShippingCostCalculator({
               ...(taxSupported
                 ? { taxes: { on: taxOn, dutyRate, vatManual, vat: vatManual ? vatInput : '', dutyManual, duty: dutyManual ? dutyInput : '' } }
                 : {}),
+              barcode: { on: barcodeOn, tier: barcodeTierSel },
             } as ShippingCalcState)
           : ''
       }
@@ -495,6 +509,59 @@ export default function ShippingCostCalculator({
       )}
 
       <div className="border-t border-paperLine pt-2 grid gap-1.5">
+        <label className="flex items-center gap-1.5 text-inkSoft font-semibold">
+          <input type="checkbox" checked={barcodeOn} onChange={(e) => setBarcodeOn(e.target.checked)} />
+          쿠팡 로켓 바코드 스티커 비용 자동 계산 (수량 × 크기별 수수료)
+        </label>
+        {barcodeOn && (
+          <>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-inkSoft">크기 구분</span>
+              <select
+                value={barcodeTierSel}
+                onChange={(e) => setBarcodeTierSel(e.target.value as 'auto' | BarcodeTierId)}
+                className="border border-paperLine bg-white px-1 py-1.5 text-[11px]"
+              >
+                <option value="auto">자동 (박스 크기 기준)</option>
+                {BARCODE_TIERS.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name} ({t.rangeText}) {t.fee}원
+                  </option>
+                ))}
+              </select>
+            </div>
+            {barcodeTier ? (
+              <p className="text-[11px] text-inkSoft leading-relaxed">
+                {barcodeTierSel === 'auto' && mode === 'dims' && <>세 변의 합 {Math.round(barcodeSumCm * 10) / 10}cm → </>}
+                <b>{BARCODE_TIERS.find((t) => t.id === barcodeTier)!.name}</b> {barcodeUnitFee}원 × {qty}개 ={' '}
+                <span className="font-mono text-ink">{fmt(barcodeTotal)}</span> (개당 {fmt(barcodeUnitFee)})
+              </p>
+            ) : (
+              <p className="text-[11px] text-warn">
+                {mode === 'dims'
+                  ? '가로·세로·높이를 모두 입력하면 크기(소형/중형/대형)가 자동으로 정해져요. 크기를 이미 알면 위에서 직접 고르세요.'
+                  : 'CBM 직접 입력 모드에서는 박스 크기를 몰라서 자동 판정이 안 돼요. 위에서 소형/중형/대형 중 하나를 직접 고르세요. (그 전까진 바코드 비용이 0원으로 계산돼요)'}
+              </p>
+            )}
+            {dupBarcodeRows.length > 0 && (
+              <div className="text-[11px] text-warn bg-warnBg px-2 py-1.5 grid gap-1">
+                <span>
+                  아래 부가서비스에 &quot;{dupBarcodeRows.map((r) => r.label).join('·')}&quot; 줄이 있어요. 자동 계산과 같이 쓰면 바코드 비용이 두 번 들어가요.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setExtraFees((rows) => rows.filter((r) => !isBarcodeRowLabel(r.label)))}
+                  className="text-accent underline text-left"
+                >
+                  그 줄 지우기 (그 뒤 &quot;지금 목록을 기본값으로 저장&quot;을 누르면 다음부터 안 나와요)
+                </button>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+
+      <div className="border-t border-paperLine pt-2 grid gap-1.5">
         <div className="flex items-center justify-between">
           <span className="text-inkSoft font-semibold">부가서비스 (검수·포장·서류비 등)</span>
           <button type="button" onClick={addFeeRow} className="text-accent font-semibold">
@@ -580,6 +647,14 @@ export default function ShippingCostCalculator({
               관세 {fmt(dutyValue)} + 부가세 {fmt(vatValue)}
             </span>
             <span className="font-mono text-ink">{fmt(taxTotal)}</span>
+          </div>
+        )}
+        {barcodeTotal > 0 && (
+          <div className="flex justify-between text-inkSoft">
+            <span>
+              로켓 바코드 스티커 ({barcodeUnitFee}원 × {qty}개)
+            </span>
+            <span className="font-mono text-ink">{fmt(barcodeTotal)}</span>
           </div>
         )}
         {extrasTotalBasis > 0 && (
